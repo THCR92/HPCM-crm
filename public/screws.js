@@ -113,7 +113,7 @@
       const panelHow = [...g.what].map(([k, amount]) => {
         const [type, qty, spacing] = k.split('|');
         return type === 'sq' ? `${fmt(amount)} squares x ${qty} per square`
-          : `${qty} every ${fmt(Number(spacing) / 12)}' on ${fmt(amount)}' of panel`;
+          : `${qty} every ${Number(spacing) % 12 ? `${fmt(Number(spacing))}"` : `${fmt(Number(spacing) / 12)}'`} on ${fmt(amount)}' of panel`;
       }).join(' + ');
       const trimHow = g.trim.size ? `for ${[...g.trim].map(([name, n]) => `${fmt(n)} ${name}`).join(', ')}` : '';
       const how = [panelHow, trimHow].filter(Boolean).join(' + ');
@@ -137,10 +137,12 @@
       && (r.framing === framing || r.framing === 'any'));
     const choices = fits.filter((r) => r.option_label);
     const choice = choices.find((r) => r.option_label === option) || choices.find((r) => r.is_default) || choices[0];
+    // Every rule under the chosen choice (Snap Lock's clip AND its screws every 18").
+    const chosen = choice ? choices.filter((r) => r.option_label === choice.option_label) : [];
     const plain = fits.filter((r) => !r.option_label);
     const sized = plain.filter((r) => r.length_label);
     const pick = sized.find((r) => r.length_label === length) || sized.find((r) => r.is_default) || sized[0];
-    return [...(pick ? [pick] : []), ...(choice ? [choice] : []), ...plain.filter((r) => !r.length_label)];
+    return [...(pick ? [pick] : []), ...chosen, ...plain.filter((r) => !r.length_label)];
   }
 
   // A product's rules for this kind of panel, with the line's choice.

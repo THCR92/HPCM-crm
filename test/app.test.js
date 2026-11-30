@@ -788,13 +788,13 @@ test('screws: per-profile rules for through-fastener, nail flange and snap lock 
     customer_id: c.customer_id, auto_screws: true, framing: 'wood', ...extra,
     sections: [
       { area: 'roof', items: [
-        // 20 @ 16'8" x 36" = 10 squares -> 900 screws -> 4 bags
+        // 20 @ 16'8" x 36" = 10 squares -> 1000 screws (100 a square, Tyler 2026-11-30) -> 4 bags
         { product_id: pbr, color_id: red, pieces: 20, length_in: 200, unit_price: 5.65 },
         // snap lock 10 @ 10': 5 every-2' spots each -> 50 clips + 100 panheads
         { product_id: snap, color_id: red, pieces: 10, length_in: 120, width_in: 16, unit_price: 3.65 },
         // nail flange 6 @ 10'10": 6 spots each (rounded up) -> 36 panheads
         { product_id: nf, color_id: red, pieces: 6, length_in: 130, width_in: 16, unit_price: 3.65 }] },
-      // 4 @ 12'6" x 36" = 1.5 squares -> 135 screws -> 1 bag
+      // 4 @ 12'6" x 36" = 1.5 squares -> 150 screws -> 1 bag
       { area: 'wall', items: [{ product_id: tuff, color_id: tan, pieces: 4, length_in: 150, unit_price: 5.65 }] },
       ...(extra.sections || []),
     ],
@@ -812,7 +812,7 @@ test('screws: per-profile rules for through-fastener, nail flange and snap lock 
   // Woodtite is $30 a bag (Tyler 2026-11-12, migration 053).
   assert.deepStrictEqual(rows.map((r) => [r.product_id, r.color_id, r.pieces, r.unit_price, r.is_auto]), [
     [woodtite, red, 4, 30, true], [clip, null, 50, 0.55, true], [panhead, null, 1, 38, true], [woodtite, tan, 1, 30, true]]);
-  assert.match(rows[0].description, /^900 screws: 10 squares x 90 per square, 250 per bag$/);
+  assert.match(rows[0].description, /^1000 screws: 10 squares x 100 per square, 250 per bag$/);
   assert.match(rows[2].description, /^136 screws: 2 every 2' on 100' of panel \+ 1 every 2' on 65' of panel, 250 per bag$/);
 
   // Longer screws on wood; self drilling on steel. Standing seam is the same on both.
@@ -826,6 +826,14 @@ test('screws: per-profile rules for through-fastener, nail flange and snap lock 
   rows = await screws();
   assert.deepStrictEqual(rows.map((r) => [r.product_id, r.pieces, r.unit_price]), [[selfDrill, 4, 40], [clip, 50, 0.55], [panhead, 1, 38], [selfDrill, 1, 40]]);
   assert.strictEqual(rows[0].section_id, sectionId);
+  // Snap Lock every 18" (Tyler 2026-11-30): 10 @ 10' -> 7 spots each -> 70 clips + 140 panheads (+ 36 nail flange = 1 bag).
+  const o18 = order({ framing: 'steel', sections: [{ section_id: sectionId, area: 'other', label: 'Screws', auto: true, items: [] }] });
+  o18.sections[0].items[1] = { ...o18.sections[0].items[1], screw_option: 'every 18"' };
+  res = await post(`/orders/${id}`, o18);
+  assert.ok((await res.json()).ok);
+  rows = await screws();
+  assert.deepStrictEqual(rows.map((r) => [r.product_id, r.pieces]), [[selfDrill, 4], [clip, 70], [panhead, 1], [selfDrill, 1]]);
+  assert.match(rows[2].description, /^176 screws: 2 every 18" on 100' of panel \+ 1 every 2' on 65' of panel, 250 per bag$/);
 
   // With it off, lines the form sends are kept as typed.
   res = await post(`/orders/${id}`, order({ auto_screws: false, sections: [{ area: 'other', label: 'Screws',
@@ -870,7 +878,7 @@ test('trim screws: own lines in the trim color, choice per line, quote picks the
   assert.ok(out.ok, out.error);
   rows = await screws();
   assert.deepStrictEqual(rows.map((r) => [r.product_id, r.color_id, r.pieces]), [[woodtite, red, 5]]);
-  assert.strictEqual(rows[0].description, '1090 screws: 10 squares x 90 per square + for 10 Ridge Cap 26 GA, 5 Gable 2x4, 250 per bag');
+  assert.strictEqual(rows[0].description, '1190 screws: 10 squares x 100 per square + for 10 Ridge Cap 26 GA, 5 Gable 2x4, 250 per bag');
 
   out = await save(id, { sections: [panels, trim('every 9"')] });
   assert.ok(out.ok, out.error);
@@ -2682,7 +2690,7 @@ test('Board & Batten screws: panheads every 6" (usual), 12" or 18" per line; mar
   const out = await (await post('/orders', quote(null))).json();
   let lines = await screwLine(out.order_id);
   assert.deepStrictEqual(lines.map((l) => [l.product_id, Number(l.pieces), l.color_id]), [[panhead, 4, null]]);
-  assert.match(lines[0].description, /^1000 screws: 1 every 0\.5' on 500' of panel/);
+  assert.match(lines[0].description, /^1000 screws: 1 every 6" on 500' of panel/);
   const again = await (await post(`/orders/${out.order_id}`, quote('every 12"'))).json();
   assert.ok(again.ok, JSON.stringify(again));
   assert.strictEqual(Number((await screwLine(out.order_id))[0].pieces), 2);
