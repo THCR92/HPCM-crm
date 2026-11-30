@@ -48,7 +48,8 @@ const TABS = {
   approved: { label: 'Customer accepted', where: `o.status = 'quote' AND o.customer_decision = 'approved' AND NOT ${Waiting.EXPIRED}` },
   expired: { label: 'Expired quotes', where: Waiting.EXPIRED },
   shop: { label: 'In the shop', where: "o.status IN ('confirmed','in_production','ready')" },
-  completed: { label: 'Completed', where: "o.status IN ('completed','invoiced')" },
+  // Most recently completed first (Tyler 2026-11-30).
+  completed: { label: 'Completed', where: "o.status IN ('completed','invoiced')", order: 'o.completed_at DESC NULLS LAST, o.order_id DESC' },
   all: { label: 'All', where: 'true' },
 };
 
@@ -576,7 +577,7 @@ router.get('/', async (req, res) => {
     WHERE ${TABS[tab].where}
       AND ($1 = '' OR o.order_number ILIKE '%' || $1 || '%' OR o.job_name ILIKE '%' || $1 || '%'
            OR o.po_number ILIKE '%' || $1 || '%' OR c.display_name ILIKE '%' || $1 || '%' OR o.sales_rep ILIKE '%' || $1 || '%')
-    ORDER BY o.need_by NULLS LAST, o.order_id DESC`, [q]);
+    ORDER BY ${TABS[tab].order || 'o.need_by NULLS LAST, o.order_id DESC'}`, [q]);
   const prices = can('prices');
   const { rows: [waiting] } = await query(`SELECT count(*)::int AS n FROM orders o WHERE ${Waiting.WAITING}`);
   res.send(layout({
