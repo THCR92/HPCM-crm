@@ -1859,6 +1859,35 @@ test('customer portal: customers write their own quotes at list prices and add d
   assert.match(await res.text(), /New quote \(from/);
 });
 
+test('material ordered: staff record when, where from and who; the customer sees it in the portal', async () => {
+  const { rows: [c] } = await query("INSERT INTO customers (display_name, portal_enabled) VALUES ('Mat ' || gen_random_uuid(), true) RETURNING customer_id");
+  const pbr = await productId('PNL-PBR-26');
+  const id = Number((await (await post('/orders', { customer_id: c.customer_id, job_name: 'Shop',
+    sections: [{ area: 'wall', items: [{ product_id: pbr, pieces: 2, length_in: 120, unit_price: 5 }] }] })).json()).redirect.split('/').pop());
+  const form = (path, body) => fetch(base + path, { method: 'POST', redirect: 'manual', body: new URLSearchParams(body) });
+  const add = { ordered_on: '2026-11-30', supplier: 'Coated Metals Group (CMG)', ordered_by: 'Tyler Humphrey', note: '26 ga Charcoal coil' };
+  // Not on a quote.
+  assert.doesNotMatch(await (await fetch(`${base}/orders/${id}`)).text(), /Material ordered/);
+  assert.match(decodeURIComponent((await form(`/orders/${id}/material`, add)).headers.get('location')), /once the quote is ordered/);
+  await query("UPDATE orders SET status = 'confirmed', need_by = current_date + 10 WHERE order_id = $1", [id]);
+  assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /\+ Material ordered/);
+  assert.match(decodeURIComponent((await form(`/orders/${id}/material`, { ...add, supplier: '' })).headers.get('location')), /where it was ordered from/);
+  await form(`/orders/${id}/material`, add);
+  const page = await (await fetch(`${base}/orders/${id}`)).text();
+  assert.match(page, /11\/30\/2026<\/strong> from <strong>Coated Metals Group \(CMG\)<\/strong>, ordered by Tyler Humphrey/);
+  // The customer sees it.
+  const { rows: [l] } = await query(`INSERT INTO customer_logins (customer_id, full_name, email, password_hash, role)
+    VALUES ($1, 'Pat', 'pat-' || gen_random_uuid() || '@example.com', 'x', 'admin') RETURNING login_id`, [c.customer_id]);
+  const sid = `ptest-${l.login_id}-${Date.now()}`;
+  await query("INSERT INTO customer_sessions (session_id, login_id, expires_at) VALUES ($1, $2, now() + interval '1 day')", [sid, l.login_id]);
+  const portal = await (await fetch(`${base}/portal/orders/${id}`, { headers: { cookie: `hpcm_portal=${sid}` } })).text();
+  assert.match(portal, /Material ordered[\s\S]*Coated Metals Group \(CMG\)[\s\S]*Tyler Humphrey[\s\S]*26 ga Charcoal coil/);
+  // A mistake can be removed.
+  const { rows: [m] } = await query('SELECT material_order_id FROM order_material_orders WHERE order_id = $1', [id]);
+  await form(`/orders/${id}/material/${m.material_order_id}/delete`, {});
+  assert.strictEqual((await query('SELECT count(*)::int AS n FROM order_material_orders WHERE order_id = $1', [id])).rows[0].n, 0);
+});
+
 test('length check photos can be turned off: an order completes without them', async () => {
   const form = (path, body) => fetch(base + path, { method: 'POST', body: new URLSearchParams(body), redirect: 'manual' });
   await form('/admin/settings/photos', {});

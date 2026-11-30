@@ -504,3 +504,9 @@ h2.inline-h { display: inline; }
 .site-label { background: #b45309; color: #fff; text-align: center; font-weight: 700; padding: .35rem 12px; font-size: .9rem; }
 .site-label a { color: #fff; }
 @media print { .site-label { display: none; } }
+
+/* Material ordered list (order page + portal) */
+ul.plain { list-style: none; padding: 0; margin: .3rem 0 .6rem; }
+ul.plain li { padding: .25rem 0; border-bottom: 1px solid #e5e7eb; }
+ul.plain li:last-child { border-bottom: 0; }
+.material-orders { margin: 1rem 0; }

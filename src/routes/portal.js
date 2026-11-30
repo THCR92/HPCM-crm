@@ -20,6 +20,7 @@ const {
 } = require('./orders');
 const { INVITE_DAYS, DECLINE_REASONS, SHOP_HOURS, SHOP_ADDRESS, SHOP_MAP } = require('./portal-shared');
 const mail = require('../mail');
+const MaterialOrders = require('../material-orders');
 const proof = require('../proof');
 const notices = require('../notices');
 const Waiting = require('../waiting');
@@ -430,6 +431,7 @@ router.get('/portal/orders/:id(\\d+)', signedIn, async (req, res) => {
     ${req.query.error ? html`<div class="alert no-print">${req.query.error}</div>` : ''}
     ${req.query.placed ? html`<div class="notice no-print">Your order is placed. We'll start on it and let you know when it's ready.</div>` : ''}
     <div class="no-print">${steps(o)}</div>
+    ${MaterialOrders.portalSection(o, await MaterialOrders.list(o.order_id))}
     ${handoffBox(o)}
     ${placedBox}
     ${decided || ''}

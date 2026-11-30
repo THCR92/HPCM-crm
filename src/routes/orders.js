@@ -7,6 +7,7 @@ const { query, tx } = require('../db');
 const { feetInches } = require('../length');
 const { RUNNABLE, footage, runError } = require('../production');
 const { syncOrderSupplies } = require('../supplies');
+const MaterialOrders = require('../material-orders');
 const qbo = require('../qbo');
 const mail = require('../mail');
 const { quotePdf, drawingFiles } = require('../quote-pdf');
@@ -845,6 +846,29 @@ router.post('/:id(\\d+)/correct/cancel', need('status'), async (req, res) => {
   res.redirect(`/orders/${id}`);
 });
 
+// Material ordered for the order (Tyler 2026-11-30): add one, or remove a mistake.
+router.post('/:id(\\d+)/material', need('quotes', 'status', 'inventory'), async (req, res) => {
+  const id = Number(req.params.id);
+  const t = (v, n) => String(v || '').trim().slice(0, n);
+  const b = req.body;
+  const back = (q = '') => res.redirect(`/orders/${id}${q}#material`);
+  const { rows: [o] } = await query('SELECT status FROM orders WHERE order_id = $1', [id]);
+  if (!o) return res.status(404).send('Order not found');
+  if (!MaterialOrders.SHOWN.includes(o.status)) return back(`?status_error=${encodeURIComponent('Material is recorded once the quote is ordered.')}`);
+  const on = /^\d{4}-\d{2}-\d{2}$/.test(b.ordered_on || '') ? b.ordered_on : null;
+  if (!on || !t(b.supplier, 200) || !t(b.ordered_by, 200)) {
+    return back(`?status_error=${encodeURIComponent('Enter the date, where it was ordered from, and who ordered it.')}`);
+  }
+  await query(`INSERT INTO order_material_orders (order_id, ordered_on, supplier, ordered_by, note, created_by)
+    VALUES ($1, $2, $3, $4, $5, $6)`, [id, on, t(b.supplier, 200), t(b.ordered_by, 200), t(b.note, 300) || null, userName()]);
+  back();
+});
+
+router.post('/:id(\\d+)/material/:mid(\\d+)/delete', need('quotes', 'status', 'inventory'), async (req, res) => {
+  await query('DELETE FROM order_material_orders WHERE order_id = $1 AND material_order_id = $2', [req.params.id, req.params.mid]);
+  res.redirect(`/orders/${req.params.id}#material`);
+});
+
 // What the customer said in the portal, and whether they can see this quote there.
 const { DECLINE_REASONS } = require('./portal-shared');
 function portalNote(o) {
@@ -1240,6 +1264,10 @@ router.get('/:id(\\d+)', async (req, res) => {
         ${totalsRows(o)}
       </table>
     </section>` : ''}
+    ${MaterialOrders.staffSection(o, await MaterialOrders.list(o.order_id), {
+    canEdit: can('quotes') || can('status') || can('inventory'), who: req.user.full_name || '',
+    suppliers: (await query('SELECT name FROM suppliers WHERE active ORDER BY name')).rows.map((r) => r.name),
+    staff: (await query('SELECT full_name FROM users WHERE active AND full_name IS NOT NULL ORDER BY full_name')).rows.map((r) => r.full_name) })}
     ${photosSection(o, await proof.photosRequired())}
     ${drawingsSection(o)}
     ${rentals}
