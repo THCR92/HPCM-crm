@@ -8,6 +8,7 @@ const { feetInches } = require('../length');
 const { RUNNABLE, footage, runError } = require('../production');
 const { syncOrderSupplies } = require('../supplies');
 const MaterialOrders = require('../material-orders');
+const TrimPrice = require('../../public/trim-price');
 const qbo = require('../qbo');
 const mail = require('../mail');
 const { quotePdf, drawingFiles } = require('../quote-pdf');
@@ -74,7 +75,7 @@ async function loadOrder(id) {
   const { rows: sections } = await query(
     'SELECT * FROM order_sections WHERE order_id = $1 ORDER BY sort_order, section_id', [id]);
   const { rows: items } = await query(`
-    SELECT oi.*, p.name AS product_name, p.sku, p.category, p.is_rental, p.needs_pitch, p.needs_dims,
+    SELECT oi.*, p.name AS product_name, p.sku, p.category, p.is_rental, p.needs_pitch, p.needs_dims, p.needs_drawing,
            EXISTS (SELECT 1 FROM order_attachments a WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof) AS has_drawing, p.gauge_id AS product_gauge_id, p.girth_in AS product_girth_in,
            p.flat_extra_in AS product_flat_extra,
            (SELECT pp.coil_extra_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS coil_extra,
@@ -113,7 +114,7 @@ async function loadOrder(id) {
 async function loadCatalog() {
   const { rows: products } = await query(`
     SELECT p.product_id AS id, p.name, p.category, p.pricing_unit AS unit, p.price_varies, p.taxable,
-           p.needs_pitch AS pitches, p.is_cut_to_length, p.standard_length_in, p.max_length_in, p.girth_in AS girth, p.no_color, p.needs_dims,
+           p.needs_pitch AS pitches, p.is_cut_to_length, p.standard_length_in, p.max_length_in, p.girth_in AS girth, p.no_color, p.needs_dims, p.needs_drawing,
            p.flat_extra_in AS flat_extra, p.price_per_flat_in AS rate, cp.unit_price AS price,
            pp.coverage_width_in AS cov, pp.min_coverage_in AS cov_min, pp.max_coverage_in AS cov_max, pp.coil_extra_in AS coil_extra,
            pp.fastening::text AS fastening, p.profile_id, pp.name AS profile_name, g.gauge,
@@ -286,15 +287,16 @@ function parseSections(b, productsById) {
         throw new UserError(`${where(ii + 1)}: ${p.name} needs a length.`);
       }
       let width = blank(it.width_in) ? null : Number(it.width_in);
-      if (p.category === 'custom_trim' && !(width > 0)) {
-        throw new UserError(`${where(ii + 1)}: enter the girth (flat width in inches) for custom trim.`);
+      if (TrimPrice.flatPriced(p) && !(width > 0)) {
+        throw new UserError(p.category === 'custom_trim' ? `${where(ii + 1)}: enter the girth (flat width in inches) for custom trim.`
+          : `${where(ii + 1)}: enter the flat width (inches) for ${p.name}.`);
       }
       // Any trim (and anything with a standard flat width) takes a flat width: wider or
       // narrower ridge cap is priced by it; other trim just tells the shop the strip.
       const sized = p.unit === 'each' && (p.girth > 0 || p.category === 'trim');
       if (width !== null && !(width > 0)) throw new UserError(`${where(ii + 1)}: width must be more than zero.`);
       if (width >= 1000) throw new UserError(`${where(ii + 1)}: a width of ${it.width_in}" looks wrong. Widths are in inches.`);
-      if (p.category !== 'panel' && p.category !== 'custom_trim' && !sized) width = null;
+      if (p.category !== 'panel' && !TrimPrice.flatPriced(p) && !sized) width = null;
       const price = blank(it.unit_price) ? null : Number(it.unit_price);
       if (price === null || !(price >= 0)) throw new UserError(`${where(ii + 1)}: ${p.name} needs a price.`);
       if (price >= 1e7) throw new UserError(`${where(ii + 1)}: a price of $${it.unit_price} looks wrong.`);
@@ -394,7 +396,7 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
   if (!orderId) header.created_by = who;
   const { rows: prodRows } = await query(`
     SELECT p.product_id AS id, p.name, p.category, p.pricing_unit AS unit, p.taxable, p.max_length_in,
-           p.needs_pitch AS pitches, p.girth_in AS girth, p.no_color, p.needs_dims, p.profile_id, pp.name AS profile_name, pp.coverage_width_in AS cov,
+           p.needs_pitch AS pitches, p.girth_in AS girth, p.no_color, p.needs_dims, p.price_per_flat_in AS rate, p.profile_id, pp.name AS profile_name, pp.coverage_width_in AS cov,
            pp.fastening::text AS fastening, p.standard_length_in,
            pp.closure_product_id AS closure_id, pp.outer_closure_product_id AS outer_closure_id, pp.vented_closure_product_id AS vented_closure_id, cp.unit_price AS price
     FROM products p LEFT JOIN panel_profiles pp USING (profile_id) LEFT JOIN v_current_prices cp USING (product_id)`);
@@ -762,6 +764,13 @@ router.post('/:id(\\d+)/status', async (req, res) => {
         WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof)) ORDER BY oi.line_no`, [req.params.id]);
     if (noDims.length) {
       return res.redirect(`${back}?status_error=${encodeURIComponent(`${[...new Set(noDims.map((r) => r.name))].join(', ')} needs its size (top and side height) and a drawing uploaded to its line (edit the quote) before approving.`)}`);
+    }
+    // Items made from a drawing (commercial box gutters and downspouts, Tyler 2026-11-30).
+    const { rows: noDrawing } = await query(`SELECT DISTINCT p.name FROM order_items oi JOIN products p USING (product_id)
+      WHERE oi.order_id = $1 AND p.needs_drawing AND NOT EXISTS (SELECT 1 FROM order_attachments a
+        WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof) ORDER BY p.name`, [req.params.id]);
+    if (noDrawing.length) {
+      return res.redirect(`${back}?status_error=${encodeURIComponent(`Upload a drawing to the ${noDrawing.map((r) => r.name).join(', ')} line${noDrawing.length === 1 ? '' : 's'} (edit the quote) before approving.`)}`);
     }
   }
   // Ready (or completed without going through Ready) needs a length check photo of every line.

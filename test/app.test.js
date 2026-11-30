@@ -1896,6 +1896,36 @@ test('material ordered: staff record when, where from and who; the customer sees
   assert.strictEqual((await query('SELECT count(*)::int AS n FROM order_material_orders WHERE order_id = $1', [id])).rows[0].n, 0);
 });
 
+test('commercial box gutters: priced per flat inch, need a flat width, and a drawing before ordering', async () => {
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Box ' || gen_random_uuid()) RETURNING customer_id");
+  const gut = await productId('GUT-BOX-COMM-26');
+  const { rows: [g] } = await query(`SELECT p.category, p.price_per_flat_in, cp.unit_price FROM products p
+    JOIN v_current_prices cp USING (product_id) WHERE p.product_id = $1`, [gut]);
+  assert.deepStrictEqual([g.category, Number(g.price_per_flat_in), Number(g.unit_price)], ['downspout', 3.4, 3.4]);
+  for (const sku of ['GUT-BOX-COMM-24', 'DS-BOX-COMM-OPEN-24', 'DS-BOX-COMM-OPEN-26', 'DS-BOX-COMM-CLOSED-24', 'DS-BOX-COMM-CLOSED-26']) {
+    assert.ok(await productId(sku), sku);
+  }
+  const line = (extra) => ({ customer_id: c.customer_id, job_name: 'Warehouse',
+    sections: [{ area: 'other', items: [{ product_id: gut, pieces: 2, length_in: 120, unit_price: 68, ...extra }] }] });
+  let res = await post('/orders', line({}));
+  assert.strictEqual(res.status, 400);
+  assert.match((await res.json()).error, /flat width/);
+  res = await post('/orders', line({ width_in: 20 }));
+  const out = await res.json();
+  assert.ok(out.ok, out.error);
+  const id = Number(out.redirect.split('/').pop());
+  const { rows: [it] } = await query('SELECT order_item_id, width_in, billable_qty, line_total FROM order_items WHERE order_id = $1', [id]);
+  assert.deepStrictEqual([it.width_in, it.billable_qty, it.line_total], [20, 2, 136]);
+  // No drawing on the line: it can't become an order.
+  const setStatus = () => fetch(`${base}/orders/${id}/status`, { method: 'POST', redirect: 'manual',
+    body: new URLSearchParams({ status: 'confirmed', need_by: '2099-01-15' }) });
+  assert.match(decodeURIComponent((await setStatus()).headers.get('location')), /Upload a drawing to the Commercial Box Gutter 26 GA line/);
+  await query(`INSERT INTO order_attachments (order_id, order_item_id, filename, content_type, byte_size, data)
+    VALUES ($1, $2, 'gutter.pdf', 'application/pdf', 1, '\\x00')`, [id, it.order_item_id]);
+  await setStatus();
+  assert.strictEqual((await query('SELECT status FROM orders WHERE order_id = $1', [id])).rows[0].status, 'confirmed');
+});
+
 test('length check photos can be turned off: an order completes without them', async () => {
   const form = (path, body) => fetch(base + path, { method: 'POST', body: new URLSearchParams(body), redirect: 'manual' });
   await form('/admin/settings/photos', {});

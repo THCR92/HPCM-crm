@@ -223,9 +223,10 @@
                   : std ? `Flat width in inches (coil it takes). The list price is for ${std}&quot; flat; other widths are priced by it.`
                     : 'Flat width in inches (coil it takes).'}"><span class="unit">" flat</span>`;
     }
-    if (p.category === 'custom_trim') {
-      return `<input class="w-num" data-f="width_in" type="number" step="0.125" min="0.125"
-                value="${esc(row.width_in)}" placeholder="girth" title="Girth: flat stretch-out width in inches.${p.rate ? ` Priced at $${Number(p.rate).toFixed(2)} per flat inch per 10' piece.` : ''}"><span class="unit">" girth</span>`;
+    if (window.TrimPrice.flatPriced(p)) {
+      const word = p.category === 'custom_trim' ? 'girth' : 'flat';
+      return `<input class="w-num ${Number(row.width_in) > 0 ? '' : 'missing'}" data-f="width_in" type="number" step="0.125" min="0.125"
+                value="${esc(row.width_in)}" placeholder="${word}" title="${p.category === 'custom_trim' ? 'Girth' : 'Flat width'}: flat stretch-out width in inches.${p.rate ? ` Priced at $${Number(p.rate).toFixed(2)} per flat inch per 10' piece.` : ''}"><span class="unit">" ${word}</span>`;
     }
     return '';
   }
@@ -273,7 +274,7 @@
     const saved = row.saved_files || [];
     const names = [...saved.map((f) => f.name), ...(row.files || []).map((f) => f.name)];
     const odd = p && (p.category === 'trim' || p.category === 'custom_trim' || p.category === 'downspout');
-    if (p && p.needs_dims && !names.length) {
+    if (p && (p.needs_dims || p.needs_drawing) && !names.length) {
       return `<div class="line-files">
       <label class="btn small upload-btn" title="Add a PDF or picture (JPG or PNG) for this line">📎 Upload
         <input type="file" data-upload accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" multiple hidden></label>
@@ -758,7 +759,10 @@
         const std = window.TrimPrice.standardWidth(p);
         row.width_in = std ? String(std) : '';
       }
-    } else if (!p || p.category !== 'custom_trim') {
+    } else if (!window.TrimPrice.flatPriced(p)) {
+      row.width_in = '';
+    } else if (row.lastProduct !== undefined && row.lastProduct !== null && row.lastProduct !== p.id
+      && !window.TrimPrice.flatPriced(productById.get(Number(row.lastProduct)))) {
       row.width_in = '';
     }
     row.lastProduct = p ? p.id : null;

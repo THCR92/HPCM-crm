@@ -95,7 +95,10 @@ router.post('/products/:id(\\d+)/price', need('catalog'), async (req, res) => {
     ON CONFLICT (product_id, effective_from) DO UPDATE SET unit_price = EXCLUDED.unit_price`,
   [req.params.id, price]);
   // Custom trim's price is its rate per flat inch.
-  await query("UPDATE products SET price_per_flat_in = $2 WHERE product_id = $1 AND category = 'custom_trim'", [req.params.id, price]);
+  // So is a commercial box gutter's or downspout's (Tyler 2026-11-30).
+  await query(`UPDATE products SET price_per_flat_in = $2 WHERE product_id = $1
+    AND (category = 'custom_trim' OR (category = 'downspout' AND pricing_unit = 'each' AND price_per_flat_in IS NOT NULL AND girth_in IS NULL))`,
+  [req.params.id, price]);
   res.redirect('/products?saved=1');
 });
 

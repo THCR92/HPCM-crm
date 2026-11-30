@@ -203,6 +203,7 @@ async function productForm(res, p, error, back) {
       <label class="check"><input type="checkbox" name="is_cut_to_length" value="1" ${p.is_cut_to_length ? 'checked' : ''}> Every line needs a length</label>
       <label class="check"><input type="checkbox" name="no_color" value="1" ${p.no_color ? 'checked' : ''}> No color (this item doesn't come in colors)</label>
       <label class="check"><input type="checkbox" name="needs_dims" value="1" ${p.needs_dims ? 'checked' : ''}> Made to fit: each line needs the size (top and side height) and a drawing</label>
+      <label class="check"><input type="checkbox" name="needs_drawing" value="1" ${p.needs_drawing ? 'checked' : ''}> Each line needs a drawing uploaded before it's ordered</label>
       <label class="check"><input type="checkbox" name="taxable" value="1" ${p.taxable !== false ? 'checked' : ''}> Taxable</label>
       <label class="check"><input type="checkbox" name="track_stock" value="1" ${p.track_stock ? 'checked' : ''}> Count on hand (Supplies page)</label>
       <label class="check"><input type="checkbox" name="stock_by_color" value="1" ${p.stock_by_color ? 'checked' : ''}> Count each color separately</label>
@@ -236,6 +237,7 @@ const productFromBody = (b) => ({
   is_cut_to_length: b.is_cut_to_length === '1',
   no_color: b.no_color === '1',
   needs_dims: b.needs_dims === '1',
+  needs_drawing: b.needs_drawing === '1',
   taxable: b.taxable === '1',
   active: b.active === '1',
   track_stock: b.track_stock === '1',
@@ -249,7 +251,7 @@ function productProblem(p) {
   if (p.category === 'panel' && (!p.profile_id || !p.gauge_id)) return 'A panel needs a profile and a gauge.';
   // Custom trim is priced like the other trim: per 10' piece at a rate per flat inch (Tyler 2026-11-13).
   if (p.category === 'custom_trim' && (p.pricing_unit !== 'each' || !p.price_per_flat_in)) return 'Custom trim is priced per piece, with a price per inch of flat width.';
-  if (p.price_per_flat_in !== null && !['trim', 'custom_trim'].includes(p.category)) return 'Only trim is priced per inch of flat width.';
+  if (p.price_per_flat_in !== null && !['trim', 'custom_trim', 'downspout'].includes(p.category)) return 'Only trim and gutter supplies are priced per inch of flat width.';
   for (const k of ['standard_length_in', 'max_length_in', 'girth_in']) {
     if (p[k] !== null && !(p[k] > 0)) return 'Lengths and widths must be more than zero.';
   }
@@ -259,7 +261,7 @@ const dbProblem = (err) => (err.code === '23505' ? 'Another product already uses
   : err.code === '23514' ? 'Those settings don\'t fit together (a panel needs a profile and gauge; custom trim is per sq ft).' : null);
 
 const COLS = ['name', 'sku', 'category', 'pricing_unit', 'profile_id', 'gauge_id', 'standard_length_in',
-  'max_length_in', 'girth_in', 'price_per_flat_in', 'is_cut_to_length', 'taxable', 'track_stock', 'stock_by_color', 'is_rental', 'needs_pitch', 'no_color', 'needs_dims'];
+  'max_length_in', 'girth_in', 'price_per_flat_in', 'is_cut_to_length', 'taxable', 'track_stock', 'stock_by_color', 'is_rental', 'needs_pitch', 'no_color', 'needs_dims', 'needs_drawing'];
 
 router.get('/admin/products/new', need('catalog'), async (req, res) => {
   // "Copy" on the Price list: a new product that starts with another one's settings and price.

@@ -34,7 +34,14 @@
     return null;
   }
 
-  const api = { piecePrice, standardWidth };
+  // Priced only by a flat width the line must give, with no standard one: custom trim, and
+  // commercial box gutters and downspouts (Tyler 2026-11-30).
+  function flatPriced(p) {
+    return Boolean(p) && (p.category === 'custom_trim'
+      || (p.category === 'downspout' && p.unit === 'each' && Number(p.rate) > 0 && !(Number(p.girth) > 0)));
+  }
+
+  const api = { piecePrice, standardWidth, flatPriced };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TrimPrice = api;
 }(this));
