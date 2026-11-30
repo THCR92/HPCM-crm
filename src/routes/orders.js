@@ -27,6 +27,8 @@ const weekday = (d) => {
 const router = require('../async-router')();
 
 const EDITABLE = ['quote', 'confirmed', 'in_production', 'ready'];
+// Completed orders can be corrected (wrong measurements or quantities, Tyler 2026-11-30).
+const CORRECTABLE = ['completed', 'invoiced'];
 // Statuses a person can pick. "invoiced" is set when the order goes to QuickBooks.
 const SETTABLE = ['quote', 'confirmed', 'in_production', 'ready', 'completed', 'cancelled'];
 const APPROVED = ['confirmed', 'in_production', 'ready', 'completed'];
@@ -424,6 +426,7 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
     header.delivery_charge = 0;
   }
 
+  let correcting = false;
   return tx(async (db) => {
     const cols = Object.keys(header);
     // What the customer approves: if the lines or charges change, they answer again.
@@ -433,9 +436,10 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
       FROM v_order_totals t WHERE t.order_id = $1`, [orderId])).rows[0]?.f;
     const before = orderId ? await fingerprint() : null;
     if (orderId) {
-      const { rows: [cur] } = await db.query('SELECT status FROM orders WHERE order_id = $1 FOR UPDATE', [orderId]);
+      const { rows: [cur] } = await db.query('SELECT status, correcting FROM orders WHERE order_id = $1 FOR UPDATE', [orderId]);
       if (!cur) throw new UserError('Order not found.');
-      if (!EDITABLE.includes(cur.status)) {
+      correcting = cur.correcting && CORRECTABLE.includes(cur.status);
+      if (!EDITABLE.includes(cur.status) && !correcting) {
         throw new UserError(`This order is ${STATUS_LABEL[cur.status].toLowerCase()} and can't be edited. Reopen it first.`);
       }
       await db.query(`UPDATE orders SET ${cols.map((c, i) => `${c} = $${i + 1}`).join(', ')}
@@ -523,14 +527,26 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
         }
       }
     }
-    // Lines may have changed, so any pack checks have to be done again.
-    await db.query('UPDATE order_items SET packed_at = NULL, packed_by = NULL WHERE order_id = $1 AND packed_at IS NOT NULL', [orderId]);
-    await db.query(`UPDATE order_bundles b SET packed_at = NULL, packed_by = NULL FROM order_items oi
-      WHERE oi.order_item_id = b.order_item_id AND oi.order_id = $1 AND b.packed_at IS NOT NULL`, [orderId]);
+    // Lines may have changed, so any pack checks have to be done again (not on a
+    // correction: that order already went out).
+    if (!correcting) {
+      await db.query('UPDATE order_items SET packed_at = NULL, packed_by = NULL WHERE order_id = $1 AND packed_at IS NOT NULL', [orderId]);
+      await db.query(`UPDATE order_bundles b SET packed_at = NULL, packed_by = NULL FROM order_items oi
+        WHERE oi.order_item_id = b.order_item_id AND oi.order_id = $1 AND b.packed_at IS NOT NULL`, [orderId]);
+    }
     // Bundles that no longer add up to their line's pieces are split again.
     await db.query(`DELETE FROM order_bundles b USING order_items oi
       WHERE oi.order_item_id = b.order_item_id AND oi.order_id = $1
         AND oi.pieces <> (SELECT sum(pieces) FROM order_bundles x WHERE x.order_item_id = oi.order_item_id)`, [orderId]);
+    // A correction is done once it's saved: the order locks again, supplies taken from
+    // stock follow the new lines, and the record keeps the new total.
+    if (correcting) {
+      await db.query('UPDATE orders SET correcting = false WHERE order_id = $1', [orderId]);
+      await db.query(`UPDATE order_corrections SET saved_at = now(),
+          total_after = (SELECT grand_total FROM v_order_totals WHERE order_id = $1)
+        WHERE correction_id = (SELECT max(correction_id) FROM order_corrections WHERE order_id = $1 AND saved_at IS NULL)`, [orderId]);
+      await syncOrderSupplies(db, orderId, who);
+    }
     if (before && before !== await fingerprint()) {
       await db.query(`UPDATE orders SET customer_decision = NULL, customer_decided_at = NULL, customer_decided_by = NULL,
         customer_decision_note = NULL, customer_decline_reason = NULL WHERE order_id = $1 AND status = 'quote'`, [orderId]);
@@ -630,7 +646,9 @@ router.get('/new', need('quotes'), async (req, res) => {
 router.get('/:id(\\d+)/edit', need('quotes'), async (req, res) => {
   const order = await loadOrder(req.params.id);
   if (!order) return res.status(404).send('Order not found');
-  if (!EDITABLE.includes(order.status)) return res.redirect(`/orders/${order.order_id}`);
+  if (!EDITABLE.includes(order.status) && !(order.correcting && CORRECTABLE.includes(order.status))) {
+    return res.redirect(`/orders/${order.order_id}`);
+  }
   // Colors since hidden from new orders still show on the lines that use them.
   const { rows: hidden } = await query(`
     SELECT color_id AS id, name, label, supplier_name AS supplier, finish, finish_label, upcharge_pct AS upcharge
@@ -780,6 +798,50 @@ router.post('/:id(\\d+)/status', async (req, res) => {
   if (status === 'ready' || status === 'completed') qbo.orderCompleted(Number(req.params.id));
   if (status === 'ready' && cur.status !== 'ready') notices.orderReady(Number(req.params.id));
   res.redirect(back);
+});
+
+// Correcting a completed order: open it for one edit (with a reason), Save updates the
+// QuickBooks invoice and locks it again. It doesn't go back through the shop (Tyler 2026-11-30).
+function correctionBox(o, correcting, corrections) {
+  const history = corrections.length ? html`<p class="muted small no-print">Corrected: ${corrections.map((c) =>
+    `${new Date(c.saved_at).toLocaleDateString('en-US', { timeZone: 'America/Denver', dateStyle: 'medium' })} by ${c.started_by || 'someone'} (${c.reason})`
+    + (c.total_before != null && c.total_after != null && can('prices') && Number(c.total_before) !== Number(c.total_after)
+      ? `, total ${money(c.total_before)} to ${money(c.total_after)}` : '')).join('; ')}</p>` : '';
+  if (!CORRECTABLE.includes(o.status) || !can('status')) return history;
+  if (correcting) {
+    return html`<div class="alert no-print"><strong>Being corrected.</strong> Edit the order, fix the lines, and Save. Saving updates
+      ${o.qbo_invoice_id ? 'the QuickBooks invoice' : 'the order (and its QuickBooks invoice once it has one)'} and locks the order again.
+      <a class="btn small primary" href="/orders/${o.order_id}/edit">Edit order</a>
+      <form method="post" action="/orders/${o.order_id}/correct/cancel" class="inline"><button class="btn small">Stop without changes</button></form></div>${history}`;
+  }
+  return html`<details class="no-print correct-order"><summary class="btn small">Correct this order…</summary>
+    <form method="post" action="/orders/${o.order_id}/correct" class="row" style="margin:.5rem 0">
+      <label>What was wrong *<input name="reason" required maxlength="300" placeholder="e.g. 3 panels were 12' 4&quot;, not 12' 6&quot;"></label>
+      <button class="btn primary">Open to correct</button>
+    </form>
+    <p class="muted small">For a completed order with wrong measurements or quantities. It stays completed and doesn't go back to the shop;
+      the QuickBooks invoice gets the changes when you Save.</p></details>${history}`;
+}
+
+router.post('/:id(\\d+)/correct', need('status'), async (req, res) => {
+  const id = Number(req.params.id);
+  const reason = String(req.body.reason || '').trim().slice(0, 300);
+  const back = `/orders/${id}`;
+  if (!reason) return res.redirect(`${back}?status_error=${encodeURIComponent('Say what was wrong, so the order keeps a record of the correction.')}`);
+  const { rowCount } = await query(`UPDATE orders SET correcting = true, updated_by = $2
+    WHERE order_id = $1 AND status = ANY($3::order_status[]) AND NOT correcting`, [id, userName(), CORRECTABLE]);
+  if (rowCount) {
+    await query(`INSERT INTO order_corrections (order_id, reason, started_by, total_before)
+      SELECT $1, $2, $3, grand_total FROM v_order_totals WHERE order_id = $1`, [id, reason, userName()]);
+  }
+  res.redirect(`${back}/edit`);
+});
+
+router.post('/:id(\\d+)/correct/cancel', need('status'), async (req, res) => {
+  const id = Number(req.params.id);
+  await query('UPDATE orders SET correcting = false WHERE order_id = $1', [id]);
+  await query('DELETE FROM order_corrections WHERE order_id = $1 AND saved_at IS NULL', [id]);
+  res.redirect(`/orders/${id}`);
 });
 
 // What the customer said in the portal, and whether they can see this quote there.
@@ -1032,7 +1094,10 @@ router.post('/:id(\\d+)/email', need('prices'), async (req, res) => {
 router.get('/:id(\\d+)', async (req, res) => {
   const o = await loadOrder(req.params.id);
   if (!o) return res.status(404).send('Order not found');
-  const editable = EDITABLE.includes(o.status);
+  const correcting = o.correcting && CORRECTABLE.includes(o.status);
+  const editable = EDITABLE.includes(o.status) || correcting;
+  const { rows: corrections } = await query(`SELECT * FROM order_corrections WHERE order_id = $1 AND saved_at IS NOT NULL
+    ORDER BY correction_id`, [o.order_id]);
   // A customer's portal quote stops waiting once someone in the office opens it.
   if ((o.from_portal || o.placed_in_portal) && !o.staff_seen_at && (can('quotes') || can('approve'))) {
     await query('UPDATE orders SET staff_seen_at = now() WHERE order_id = $1', [o.order_id]);
@@ -1089,6 +1154,7 @@ router.get('/:id(\\d+)', async (req, res) => {
     </div>
     ${req.query.status_error ? html`<div class="alert no-print">${req.query.status_error}</div>` : ''}
     ${req.query.note ? html`<div class="notice no-print">${req.query.note}</div>` : ''}
+    ${correctionBox(o, correcting, corrections)}
     ${o.status === 'quote' ? html`<p class="no-print quote-line"><strong>Quote, not an order.</strong> Nothing is bought or made until it's changed to Ordered.</p>` : ''}
     ${portalNote(o)}
     ${o.from_portal ? html`<p class="no-print muted small">The customer wrote this quote in the portal, at price list prices.</p>` : ''}

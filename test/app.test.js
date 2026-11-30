@@ -140,6 +140,45 @@ test('status changes: approving needs a due date and sets the order date; comple
   assert.strictEqual(edit.status, 400);
 });
 
+test('a completed or invoiced order can be corrected: one edit with a reason, then locked again', async () => {
+  const { rows: [c] } = await query(
+    "INSERT INTO customers (display_name) VALUES ('Test ' || gen_random_uuid()) RETURNING customer_id");
+  const pbr = await productId('PNL-PBR-26');
+  const order = { customer_id: c.customer_id, job_name: 'Wrong lengths',
+    sections: [{ area: 'wall', items: [{ product_id: pbr, pieces: 4, length_in: 150, unit_price: 5.65 }] }] };
+  const id = Number((await (await post('/orders', order)).json()).redirect.split('/').pop());
+  for (const status of ['invoiced', 'completed']) {
+    await query("UPDATE orders SET status = $2, need_by = current_date, completed_at = now() WHERE order_id = $1", [id, status]);
+    const [line] = (await query('SELECT order_item_id FROM order_items WHERE order_id = $1', [id])).rows;
+    const fixed = { ...order, sections: [{ area: 'wall', items: [{ ...order.sections[0].items[0], order_item_id: line.order_item_id, length_in: 148 }] }] };
+    // Locked until someone opens it to correct.
+    assert.strictEqual((await post(`/orders/${id}`, fixed)).status, 400);
+    assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /Correct this order/);
+    const noReason = await fetch(`${base}/orders/${id}/correct`, { method: 'POST', redirect: 'manual', body: new URLSearchParams({ reason: '' }) });
+    assert.match(decodeURIComponent(noReason.headers.get('location')), /Say what was wrong/);
+    const open = await fetch(`${base}/orders/${id}/correct`, { method: 'POST', redirect: 'manual', body: new URLSearchParams({ reason: 'Panels were 12\' 4"' }) });
+    assert.match(open.headers.get('location'), new RegExp(`/orders/${id}/edit$`));
+    assert.strictEqual((await fetch(`${base}/orders/${id}/edit`, { redirect: 'manual' })).status, 200);
+    assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /Being corrected/);
+    const out = await (await post(`/orders/${id}`, fixed)).json();
+    assert.ok(out.ok, out.error);
+    const { rows: [after] } = await query('SELECT status, correcting FROM orders WHERE order_id = $1', [id]);
+    assert.deepStrictEqual([after.status, after.correcting], [status, false]);
+    assert.strictEqual((await query('SELECT length_in FROM order_items WHERE order_id = $1', [id])).rows[0].length_in, 148);
+    // Locked again, with a record of the correction.
+    assert.strictEqual((await post(`/orders/${id}`, fixed)).status, 400);
+    const { rows: [rec] } = await query('SELECT reason, total_before, total_after FROM order_corrections WHERE order_id = $1 ORDER BY correction_id DESC LIMIT 1', [id]);
+    assert.strictEqual(rec.reason, 'Panels were 12\' 4"');
+    assert.ok(Number(rec.total_after) < Number(rec.total_before) || status === 'completed');
+    order.sections[0].items[0].length_in = 148;
+  }
+  // Stop without changes: locked again, nothing recorded.
+  await fetch(`${base}/orders/${id}/correct`, { method: 'POST', redirect: 'manual', body: new URLSearchParams({ reason: 'oops' }) });
+  await fetch(`${base}/orders/${id}/correct/cancel`, { method: 'POST', redirect: 'manual' });
+  assert.strictEqual((await query('SELECT correcting FROM orders WHERE order_id = $1', [id])).rows[0].correcting, false);
+  assert.strictEqual((await query("SELECT count(*)::int AS n FROM order_corrections WHERE order_id = $1 AND reason = 'oops'", [id])).rows[0].n, 0);
+});
+
 test('terms and privacy pages open without signing in', async () => {
   for (const p of ['/legal/terms', '/legal/privacy']) {
     const res = await fetch(base + p, { anonymous: true, redirect: 'manual' });
