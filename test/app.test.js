@@ -253,7 +253,7 @@ test('colors by gauge: chart colors are loaded, gauges are saved, suppliers can 
          WHERE s.name ~* 'sheffield' AND c.name = 'Dark Bronze' AND c.finish = 'smooth') AS bronze,
       (SELECT count(*) FROM colors c JOIN suppliers s USING (supplier_id) WHERE s.name ~* 'metal\s*wholesale' AND c.active)::int AS mw`);
   assert.strictEqual(chart.coilspot, 35);
-  assert.deepStrictEqual(chart.bronze.map(Number), [22, 24]);
+  assert.deepStrictEqual(chart.bronze.map(Number), [20, 22, 24]); // 20 ga offered in the 22 ga colors (migration 086)
   assert.strictEqual(chart.mw, 0);
 
   const tag = Math.random().toString(36).slice(2, 8);
