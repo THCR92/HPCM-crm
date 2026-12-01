@@ -88,7 +88,8 @@ test('order totals are computed per pricing unit and lines keep their ids on edi
   // 3 x 10.5' = 3.15 ten-foot pieces at 12" x $3.40 = $40.80 each
   assert.deepStrictEqual(first.map((l) => l.billable_qty), [150, 50, 3.15]);
   const { rows: [t] } = await query('SELECT pre_tax_total FROM v_order_totals WHERE order_id = $1', [id]);
-  assert.strictEqual(t.pre_tax_total, 547.5 + 282.5 + 128.52 + 50);
+  // + the $200 machine setup fee for standing seam (Tyler 2026-12-01).
+  assert.strictEqual(t.pre_tax_total, 547.5 + 282.5 + 128.52 + 50 + 200);
 
   // Edit: change the roof qty, drop the wall line.
   order.sections[0].items[0] = { ...order.sections[0].items[0], order_item_id: first[0].order_item_id, pieces: 12 };
@@ -1494,7 +1495,7 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     assert.match(inv.CustomerMemo.value, /Payment is requested at pickup or delivery/);
     assert.strictEqual(inv.CustomerRef.value, qbOnly);
     assert.deepStrictEqual(inv.Line.map((l) => [l.Amount, l.SalesItemLineDetail.Qty, l.SalesItemLineDetail.TaxCodeRef.value]),
-      [[547.5, 150, 'TAX'], [75, 1, 'NON']]);
+      [[547.5, 150, 'TAX'], [75, 1, 'NON'], [200, 1, 'NON']]);
     assert.match(inv.Line[0].Description, /150\.00 sq ft/);
     assert.strictEqual(inv.TxnTaxDetail.TotalTax, o.tax_amount);
     assert.match(inv.CustomerMemo.value, /Job: Barn\nPO: PO-7/);
@@ -2390,6 +2391,39 @@ test('delivery: needs the job address; charge is $50 up to 10 miles, else $50 + 
   assert.match(await (await fetch(`${base}/orders/${out.order_id}`)).text(), /Run on site/);
   assert.deepStrictEqual(await (await fetch(`${base}/orders/delivery-charge?address=${encodeURIComponent('9 Far Rd')}`)).json(),
     { miles: 12, charge: 52.2, matched: 'TEST' });
+});
+
+test('run on site is charged like delivery; standing seam and Board & Batten quotes get the machine setup fee', async () => {
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Setup ' || gen_random_uuid()) RETURNING customer_id");
+  const snap = await productId('PNL-SL-26');
+  const pbr = await productId('PNL-PBR-26');
+  const order = (extra, pid = snap) => ({ customer_id: c.customer_id, accessories_checked: true, closures: 'none', auto_screws: false,
+    sections: [{ area: 'roof', items: [{ product_id: pid, pieces: 2, length_in: 120, width_in: pid === snap ? 18 : undefined, unit_price: 5 }] }], ...extra });
+  const totals = async (id) => (await query(`SELECT o.delivery_charge, o.setup_charge, t.pre_tax_total
+    FROM orders o JOIN v_order_totals t USING (order_id) WHERE order_id = $1`, [id])).rows[0];
+  // Run on site, 12 miles out: same charge as a delivery there; plus the setup fee.
+  let out = await (await post('/orders', order({ fulfillment: 'run_on_site', job_address_text: '9 Far Rd, Burns WY' }))).json();
+  assert.ok(out.ok, out.error);
+  let t = await totals(out.order_id);
+  assert.deepStrictEqual([Number(t.delivery_charge), Number(t.setup_charge)], [52.2, 200]);
+  assert.strictEqual(Number(t.pre_tax_total), 150 + 52.2 + 200); // 30 sq ft x $5
+  assert.match(await (await fetch(`${base}/orders/${out.order_id}`)).text(), /Machine setup/);
+  // The office can change it, or 0 for none.
+  out = await (await post(`/orders/${out.order_id}`, order({ fulfillment: 'pickup', setup_charge: 0 }))).json();
+  t = await totals(out.order_id);
+  assert.deepStrictEqual([Number(t.delivery_charge), Number(t.setup_charge)], [0, 0]);
+  out = await (await post(`/orders/${out.order_id}`, order({ fulfillment: 'pickup', setup_charge: 150 }))).json();
+  assert.strictEqual(Number((await totals(out.order_id)).setup_charge), 150);
+  // Through-fastened panels: no setup fee.
+  out = await (await post('/orders', order({ fulfillment: 'pickup', setup_charge: 200 }, pbr))).json();
+  assert.ok(out.ok, out.error);
+  assert.strictEqual(Number((await totals(out.order_id)).setup_charge), 0);
+  // An order placed before the fee existed doesn't pick it up when edited.
+  out = await (await post('/orders', order({ fulfillment: 'pickup' }))).json();
+  await query("UPDATE orders SET setup_charge = NULL, status = 'confirmed', need_by = '2099-01-01' WHERE order_id = $1", [out.order_id]);
+  out = await (await post(`/orders/${out.order_id}`, order({ fulfillment: 'pickup' }))).json();
+  assert.ok(out.ok, out.error);
+  assert.strictEqual((await totals(out.order_id)).setup_charge, null);
 });
 
 test('portal roles: Sales sends a quote, HPCM confirms it, a Manager places the order with its Need by date; the Admin runs the team', async () => {

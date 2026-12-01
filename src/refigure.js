@@ -11,7 +11,7 @@ const DIMS = /^Top ([\d.]+)" x ([\d.]+)", sides ([\d.]+)"$/;
 function bodyFromOrder(o) {
   const keys = ['customer_id', 'customer_login_id', 'job_name', 'po_number', 'sales_rep', 'job_address_text', 'contact_phone',
     'contact_email', 'fulfillment', 'need_by', 'auto_screws', 'framing', 'screw_length', 'trim_screws_for', 'closures',
-    'accessories_checked', 'closure_qty', 'delivery_charge', 'discount_amount', 'deposit_amount', 'tax_rate', 'tax_exempt',
+    'accessories_checked', 'closure_qty', 'delivery_charge', 'setup_charge', 'discount_amount', 'deposit_amount', 'tax_rate', 'tax_exempt',
     'customer_memo', 'internal_notes', 'completed_by', 'inspected_by'];
   const body = Object.fromEntries(keys.map((k) => [k, o[k]]));
   body.sections = o.sections.map((s) => ({

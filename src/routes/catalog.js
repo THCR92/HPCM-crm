@@ -21,6 +21,7 @@ router.get('/products', need('prices'), async (req, res) => {
     FROM products p LEFT JOIN v_current_prices cp USING (product_id) LEFT JOIN panel_profiles pp USING (profile_id)
     WHERE p.active ORDER BY array_position(enum_range(NULL::product_category), p.category), p.name`);
   const { rows: [tax] } = await query("SELECT value FROM app_settings WHERE key = 'sales_tax_rate'");
+  const { rows: [setup] } = await query("SELECT value FROM app_settings WHERE key = 'machine_setup_fee'");
   const premiums = await CustomerTypes.premiums();
   const groups = {};
   for (const r of rows) (groups[r.category] ||= []).push(r);
@@ -35,6 +36,12 @@ router.get('/products', need('prices'), async (req, res) => {
             style="width:6rem">%</label>
         <button class="btn small">Save</button>
       </form>` : html`<span>Sales tax for new quotes: ${tax ? Number(tax.value) : ''}%</span>`}
+      ${edit ? html`<form method="post" action="/settings/setup-fee" class="inline">
+        <label class="inline-date" title="Added to quotes with standing seam or Board &amp; Batten">Machine setup fee $
+          <input name="machine_setup_fee" type="number" step="0.01" min="0" value="${setup ? Number(setup.value).toFixed(2) : ''}"
+            style="width:6rem"></label>
+        <button class="btn small">Save</button>
+      </form>` : html`<span>Machine setup fee: ${money(setup ? setup.value : 0)}</span>`}
       ${can('screws') ? html`<a class="btn" href="/admin/screws">Screws and clips</a>` : ''}
       ${edit ? html`<a class="btn primary" href="/admin/products/new?back=products">+ Add product</a>` : ''}</div>
     ${req.query.saved === 'premiums' ? html`<div class="notice">Customer premiums saved. New quote lines use them.</div>` : ''}
@@ -184,6 +191,15 @@ router.post('/settings/tax', need('catalog'), async (req, res) => {
   if (req.body.sales_tax_rate === '' || !(r >= 0 && r < 100)) return res.status(400).send('Enter a percent from 0 to 99');
   await query(`INSERT INTO app_settings (key, value) VALUES ('sales_tax_rate', $1)
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, [String(r)]);
+  res.redirect('/products?saved=1');
+});
+
+// Machine setup fee on quotes with standing seam or Board & Batten (Tyler 2026-12-01).
+router.post('/settings/setup-fee', need('catalog'), async (req, res) => {
+  const r = Number(req.body.machine_setup_fee);
+  if (req.body.machine_setup_fee === '' || !(r >= 0)) return res.status(400).send('Enter a dollar amount, 0 or more');
+  await query(`INSERT INTO app_settings (key, value) VALUES ('machine_setup_fee', $1)
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, [String(Math.round(r * 100) / 100)]);
   res.redirect('/products?saved=1');
 });
 

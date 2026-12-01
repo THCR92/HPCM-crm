@@ -6,7 +6,7 @@
 (function () {
   const {
     order, products, colors, customers, screw_rules: screwRules = [],
-    portal = null,
+    portal = null, setup_fee: setupFee = 0,
   } = window.ORDER_FORM;
   const root = document.getElementById('order-form');
   const productById = new Map(products.map((p) => [p.id, p]));
@@ -387,27 +387,31 @@
     return days < RUSH_DAYS ? `⚠ That's ${days} business day${days === 1 ? '' : 's'} away. ${base}` : base;
   }
 
-  // Delivery and Run on site happen at the job (Tyler 2026-11-12); delivery is charged by the
-  // miles from the shop, figured by the server from the address.
+  // Delivery and Run on site happen at the job (Tyler 2026-11-12); both are charged by the
+  // miles from the shop (Run on site too since 2026-12-01), figured by the server from the address.
   const atJob = (f) => f === 'delivery' || f === 'run_on_site';
   let deliveryNote = '';
   let deliveryAuto = null;
   async function figureDelivery() {
     const h = state.header;
     const note = () => { const el = root.querySelector('#delivery-note'); if (el) el.textContent = deliveryNote; };
-    if (h.fulfillment !== 'delivery') {
-      // Back to pickup or run on site: drop a delivery charge we filled in.
+    if (!atJob(h.fulfillment)) {
+      // Back to pickup: drop a delivery charge we filled in.
       if (deliveryAuto !== null && Number(h.delivery_charge) === deliveryAuto) setDelivery('');
-      deliveryNote = h.fulfillment === 'run_on_site' ? 'We\'ll bring the roll former to the job address.' : '';
+      deliveryNote = '';
       return note();
     }
-    if (!String(h.job_address_text || '').trim()) { deliveryNote = 'Enter the job address to figure the delivery charge.'; return note(); }
+    const onSite = h.fulfillment === 'run_on_site';
+    if (!String(h.job_address_text || '').trim()) {
+      deliveryNote = `${onSite ? 'We\'ll bring the roll former to the job address. ' : ''}Enter the job address to figure the ${onSite ? 'trip' : 'delivery'} charge.`;
+      return note();
+    }
     deliveryNote = 'Figuring the delivery charge…';
     note();
     try {
       const d = await (await fetch(`${portal ? '/portal' : '/orders'}/delivery-charge?address=${encodeURIComponent(h.job_address_text)}`)).json();
       if (d.charge !== undefined) {
-        deliveryNote = `About ${d.miles} miles from our shop: delivery $${d.charge.toFixed(2)} ($50 up to 10 miles; farther, $50 plus $0.55 a mile for the round-trip miles past 10).`;
+        deliveryNote = `${onSite ? 'We\'ll bring the roll former to the job address. ' : ''}About ${d.miles} miles from our shop: ${onSite ? 'trip charge, same as delivery,' : 'delivery'} $${d.charge.toFixed(2)} ($50 up to 10 miles; farther, $50 plus $0.55 a mile for the round-trip miles past 10).`;
         // Staff can change it; a customer's quote always gets the figured charge.
         if (portal || !Number(h.delivery_charge) || Number(h.delivery_charge) === deliveryAuto) setDelivery(d.charge);
         deliveryAuto = d.charge;
@@ -460,6 +464,9 @@
     return `<div class="form-foot">
       <div class="card form-grid">
         ${moneyField('delivery_charge', 'Delivery charge')}
+        <label>Machine setup<span class="row"><span class="unit">$</span><input data-h="setup_charge" type="number" step="0.01" min="0"
+          value="${esc(h.setup_charge ?? '')}" placeholder="${setupFee.toFixed(2)}"
+          title="With standing seam or Board &amp; Batten. Blank = the standard $${setupFee.toFixed(2)}; 0 = no setup fee."></span></label>
         ${moneyField('discount_amount', 'Discount')}
         ${moneyField('deposit_amount', 'Deposit received')}
         <label>Sales tax<span class="row"><input data-h="tax_rate" type="number" step="0.001" min="0" max="99"
@@ -476,6 +483,7 @@
           <tr><th>Total LF</th><td id="t-lf"></td></tr>
           <tr><th>Materials</th><td id="t-lines"></td></tr>
           <tr><th>Delivery</th><td id="t-delivery"></td></tr>
+          <tr><th>Machine setup</th><td id="t-setup"></td></tr>
           <tr><th>Discount</th><td id="t-discount"></td></tr>
           <tr><th>Subtotal</th><td id="t-subtotal"></td></tr>
           <tr><th id="t-tax-label">Sales tax</th><td id="t-tax"></td></tr>
@@ -505,6 +513,7 @@
           <tr><th>Total LF</th><td id="t-lf"></td></tr>
           <tr hidden><th>Materials</th><td id="t-lines"></td></tr>
           <tr hidden><th>Delivery</th><td id="t-delivery"></td></tr>
+          <tr hidden><th>Machine setup</th><td id="t-setup"></td></tr>
           <tr hidden><th>Discount</th><td id="t-discount"></td></tr>
           <tr><th>Subtotal</th><td id="t-subtotal"></td></tr>
           <tr><th id="t-tax-label">Sales tax</th><td id="t-tax"></td></tr>
@@ -530,6 +539,19 @@
     const p = productById.get(Number(r.product_id));
     return p && p.category === 'panel' && p.fastening === 'through_fastened';
   }));
+
+  // Standing seam and Board & Batten (concealed-fastener panels) take the machine setup fee.
+  const hasSetupPanels = () => state.sections.some((s) => s.items.some((r) => {
+    const p = productById.get(Number(r.product_id));
+    return p && p.fastening === 'concealed';
+  }));
+  // Mirrors the server: blank = the standard fee on a quote (an older order keeps none), 0 = waived.
+  function setupAmount() {
+    if (!hasSetupPanels()) return 0;
+    const v = state.header.setup_charge;
+    if (v === '' || v === null || v === undefined) return !state.header.status || state.header.status === 'quote' || portal ? setupFee : 0;
+    return Number(v) || 0;
+  }
 
   const showClosures = () => hasClosurePanels() || state.sections[extraOf('Closures')].items.length > 0;
 
@@ -729,12 +751,14 @@
     root.querySelector('#t-lf').textContent = fmt(round2(lf));
     root.querySelector('#t-lines').textContent = money(round2(lines));
     root.querySelector('#t-delivery').textContent = money(delivery);
+    const setup = setupAmount();
+    root.querySelector('#t-setup').textContent = money(setup);
     root.querySelector('#t-discount').textContent = discount ? `−${money(discount)}` : money(0);
     // Mirrors v_order_totals: tax on taxable materials after the discount; delivery isn't taxed.
     const rate = Number(state.header.tax_rate) || 0;
     const base = Math.max(taxable - (lines > 0 ? (discount * taxable) / lines : 0), 0);
     const tax = state.header.tax_exempt ? 0 : round2((base * rate) / 100);
-    const subtotal = round2(lines + delivery - discount);
+    const subtotal = round2(lines + delivery + setup - discount);
     root.querySelector('#t-subtotal').textContent = money(subtotal);
     root.querySelector('#t-tax-label').textContent = state.header.tax_exempt ? 'Sales tax (exempt)' : `Sales tax (${rate}%)`;
     root.querySelector('#t-tax').textContent = money(tax);

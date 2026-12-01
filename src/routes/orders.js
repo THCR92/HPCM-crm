@@ -145,6 +145,7 @@ async function loadCatalog() {
   const { rows: [sp] } = await query("SELECT value FROM app_settings WHERE key = 'sized_trim_pricing'");
   return {
     products, colors, customers, default_tax_rate: await defaultTaxRate(), sized_pricing: sp ? sp.value : 'per_inch',
+    setup_fee: await setupFee(),
     screw_rules: await loadScrewRules(),
   };
 }
@@ -179,6 +180,12 @@ const amount = (v, label) => {
 };
 const blank = (v) => v === null || v === undefined || v === '';
 const isoDate = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null);
+
+// Machine setup fee on quotes with standing seam or Board & Batten (Tyler 2026-12-01).
+async function setupFee() {
+  const { rows: [r] } = await query("SELECT value FROM app_settings WHERE key = 'machine_setup_fee'");
+  return r ? Number(r.value) : 0;
+}
 
 async function defaultTaxRate() {
   const { rows: [r] } = await query("SELECT value FROM app_settings WHERE key = 'sales_tax_rate'");
@@ -226,6 +233,8 @@ function parseHeader(b) {
     accessories_checked: b.accessories_checked === true || b.accessories_checked === 'true',
     closure_qty: closureQty(b.closure_qty),
     delivery_charge: amount(b.delivery_charge, 'Delivery charge'),
+    // Blank = the standard fee (when the quote has standing seam or Board & Batten).
+    setup_charge: blank(b.setup_charge) ? null : amount(b.setup_charge, 'Machine setup'),
     discount_amount: amount(b.discount_amount, 'Discount'),
     deposit_amount: amount(b.deposit_amount, 'Deposit'),
     tax_rate: taxRate(b.tax_rate),
@@ -390,7 +399,8 @@ function withClosures(rest, auto, header, productsById) {
 // `who` names the person saving when it isn't a staff sign-in (the customer portal).
 // keys: filled with { the form's line key: saved line id }, for uploading files to new lines.
 // autoDelivery: always figure the delivery charge from the miles (customer quotes).
-async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = null, autoDelivery = false } = {}) {
+// noSetupFee: don't add the machine setup fee (estimates brought in from QuickBooks).
+async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = null, autoDelivery = false, noSetupFee = false } = {}) {
   const header = { ...parseHeader(body), ...extra };
   header.updated_by = who;
   if (!orderId) header.created_by = who;
@@ -416,17 +426,28 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
     throw new UserError(`Enter the job address for ${header.fulfillment === 'delivery' ? 'delivery' : 'Run on site'}.`);
   }
   // Run on site is for standing seam and Board & Batten (the concealed-fastener panels).
-  if (header.fulfillment === 'run_on_site' && !sections.some((s) => s.items.some((i) => i.product && i.product.fastening === 'concealed'))) {
+  const concealed = sections.some((s) => s.items.some((i) => i.product && i.product.fastening === 'concealed'));
+  if (header.fulfillment === 'run_on_site' && !concealed) {
     throw new UserError('Run on site is for standing seam or Board & Batten panels. Add those panels, or pick Pickup or Delivery.');
   }
+  // Machine setup fee with standing seam or Board & Batten (Tyler 2026-12-01): the standard fee
+  // unless the office typed another amount (0 waives it); a customer's quote always gets ours.
+  if (!concealed) header.setup_charge = 0;
+  else if (noSetupFee) header.setup_charge = header.setup_charge ?? 0;
+  else if (autoDelivery || header.setup_charge === null) {
+    // Orders placed before the fee existed don't pick it up when they're edited.
+    const { rows: [cur] } = orderId ? await query('SELECT status, setup_charge FROM orders WHERE order_id = $1', [orderId]) : { rows: [] };
+    header.setup_charge = !cur || cur.status === 'quote' ? await setupFee() : cur.setup_charge;
+  }
   // Delivery charge from the miles, when it isn't set (or it's a customer's quote: always ours).
-  if (header.fulfillment === 'delivery' && (autoDelivery || !header.delivery_charge)) {
+  // Run on site is charged the same as a delivery (Tyler 2026-12-01).
+  if (atJob(header.fulfillment) && (autoDelivery || !header.delivery_charge)) {
     const d = await Delivery.quote(header.job_address_text);
     if (d.charge !== undefined) {
       header.delivery_charge = d.charge;
       header.delivery_miles = d.miles;
     }
-  } else if (header.fulfillment !== 'delivery' && autoDelivery) {
+  } else if (!atJob(header.fulfillment) && autoDelivery) {
     header.delivery_charge = 0;
   }
 
@@ -1013,6 +1034,7 @@ function customerSheet(o, { linePrices = true, totals = true,
         ${totals ? html`<table class="totals">
           <tr><th>Materials</th><td>${money(o.lines_subtotal)}</td></tr>
           ${o.delivery_charge ? html`<tr><th>Delivery</th><td>${money(o.delivery_charge)}</td></tr>` : ''}
+          ${Number(o.setup_charge) ? html`<tr><th>Machine setup</th><td>${money(o.setup_charge)}</td></tr>` : ''}
           ${o.discount_amount ? html`<tr><th>Discount</th><td>−${money(o.discount_amount)}</td></tr>` : ''}
           ${totalsRows(o)}
         </table>` : ''}
@@ -1269,6 +1291,7 @@ router.get('/:id(\\d+)', async (req, res) => {
       <table class="totals">
         <tr><th>Materials</th><td>${money(o.lines_subtotal)}</td></tr>
         ${o.delivery_charge ? html`<tr><th>Delivery</th><td>${money(o.delivery_charge)}</td></tr>` : ''}
+        ${Number(o.setup_charge) ? html`<tr><th>Machine setup</th><td>${money(o.setup_charge)}</td></tr>` : ''}
         ${o.discount_amount ? html`<tr><th>Discount</th><td>−${money(o.discount_amount)}</td></tr>` : ''}
         ${totalsRows(o)}
       </table>

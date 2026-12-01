@@ -485,7 +485,7 @@ async function pullEstimate(e, { force = false } = {}) {
     auto_screws: false, closures: 'none', accessories_checked: true,
     sections: [{ area: 'other', label: `QuickBooks estimate ${e.DocNumber || ''}`.trim(), items }],
   };
-  const orderId = await saveOrder(have ? have.order_id : null, body, { who: FROM_QB, extra: { qbo_estimate_id: String(e.Id) } });
+  const orderId = await saveOrder(have ? have.order_id : null, body, { who: FROM_QB, noSetupFee: true, extra: { qbo_estimate_id: String(e.Id) } });
   if (e.ExpirationDate) await query('UPDATE orders SET quote_expires_on = $1 WHERE order_id = $2', [e.ExpirationDate, orderId]);
   return orderId;
 }
@@ -666,6 +666,14 @@ async function invoiceBody(o) {
       DetailType: 'SalesItemLineDetail', Description: 'Delivery', Amount: round2(o.delivery_charge),
       SalesItemLineDetail: { ItemRef: { value: await itemFor('Delivery', { type: 'Service', taxable: false }) },
         Qty: 1, UnitPrice: round2(o.delivery_charge), TaxCodeRef: taxCode(false) },
+    });
+  }
+  // Machine setup fee (standing seam, Board & Batten; Tyler 2026-12-01). Not taxed, like delivery.
+  if (Number(o.setup_charge) > 0) {
+    Line.push({
+      DetailType: 'SalesItemLineDetail', Description: 'Machine setup', Amount: round2(o.setup_charge),
+      SalesItemLineDetail: { ItemRef: { value: await itemFor('Machine Setup', { type: 'Service', taxable: false }) },
+        Qty: 1, UnitPrice: round2(o.setup_charge), TaxCodeRef: taxCode(false) },
     });
   }
   const discount = round2(Number(o.discount_amount) + lines.reduce((s, l) => s + Number(l.line_discount || 0), 0));
