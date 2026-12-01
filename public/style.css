@@ -519,10 +519,9 @@ ul.plain li:last-child { border-bottom: 0; }
 .picker h3 { margin: 18px 0 8px; font-size: 1rem; }
 /* One profile per row, the side view big enough to see the seams (Tyler 2026-12-01). */
 .picker-grid { display: flex; flex-direction: column; gap: 10px; }
-.picker-card { border: 1px solid #d6dbe4; border-radius: 6px; padding: 10px; display: flex; align-items: center; gap: 16px; }
-/* All drawn at the same scale (80 px an inch, 340 px wide), so never stretched differently. */
-.picker-card img { flex: 0 0 auto; width: 340px; max-width: 100%; height: auto; background: #fff; }
+.picker-card { border: 1px solid #d6dbe4; border-radius: 6px; padding: 10px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+/* New Tech drawings all at 180 px an inch, shown at half size (srcset 2x, no src: src would count as 1x). */
+.picker-card img { max-width: 100%; height: auto; background: #fff; }
 .picker-nopic { flex: 0 0 340px; height: 60px; display: flex; align-items: center; justify-content: center; color: #888; background: #f4f6f9; border-radius: 4px; font-size: .85rem; }
 .picker-text { display: flex; flex-direction: column; gap: 6px; }
 .picker-gauges { display: flex; flex-wrap: wrap; gap: 6px; }
-@media (max-width: 700px) { .picker-card { flex-direction: column; align-items: stretch; } .picker-nopic { width: 100%; flex-basis: auto; } }

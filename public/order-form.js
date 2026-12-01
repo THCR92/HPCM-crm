@@ -1020,10 +1020,10 @@
     const box = document.createElement('div');
     box.className = 'picker-backdrop';
     const card = (pr) => `<div class="picker-card">
-        ${pr.picture ? `<img src="${esc(pr.picture)}?v=3" alt="${esc(pr.name)}" loading="lazy">` : '<div class="picker-nopic">No picture yet</div>'}
         <div class="picker-text"><strong>${esc(pr.name)}</strong>${pr.blurb ? `<span class="muted small">${esc(pr.blurb)}</span>` : ''}
         <span class="picker-gauges">${pr.items.map((p) => `<button type="button" class="btn small ${Number(row.product_id) === p.id ? 'primary' : ''}"
-          data-pick="${p.id}">${p.gauge ? `${esc(p.gauge)} ga` : esc(p.name)}</button>`).join('')}</span></div></div>`;
+          data-pick="${p.id}">${p.gauge ? `${esc(p.gauge)} ga` : esc(p.name)}</button>`).join('')}</span></div>
+        ${pr.picture ? `<img srcset="${esc(pr.picture)}?v=4 2x" alt="${esc(pr.name)}" loading="lazy">` : ''}</div>`;
     box.innerHTML = `<div class="picker" role="dialog" aria-label="Pick a panel">
       <div class="picker-head"><strong>Pick a panel, then its gauge</strong>
         <button type="button" class="icon" data-close title="Close">✕</button></div>
