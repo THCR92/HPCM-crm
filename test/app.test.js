@@ -1903,7 +1903,7 @@ test('commercial box gutters: priced per flat inch, need a flat width, and a dra
   const { rows: [g] } = await query(`SELECT p.category, p.price_per_flat_in, cp.unit_price FROM products p
     JOIN v_current_prices cp USING (product_id) WHERE p.product_id = $1`, [gut]);
   assert.deepStrictEqual([g.category, Number(g.price_per_flat_in), Number(g.unit_price)], ['downspout', 3.4, 3.4]);
-  for (const sku of ['GUT-BOX-COMM-24', 'DS-BOX-COMM-OPEN-24', 'DS-BOX-COMM-OPEN-26', 'DS-BOX-COMM-CLOSED-24', 'DS-BOX-COMM-CLOSED-26']) {
+  for (const sku of ['GUT-BOX-COMM-22', 'DS-BOX-COMM-OPEN-22', 'DS-BOX-COMM-CLOSED-22', 'GUT-BOX-COMM-24', 'DS-BOX-COMM-OPEN-24', 'DS-BOX-COMM-OPEN-26', 'DS-BOX-COMM-CLOSED-24', 'DS-BOX-COMM-CLOSED-26']) {
     assert.ok(await productId(sku), sku);
   }
   const line = (extra) => ({ customer_id: c.customer_id, job_name: 'Warehouse',
