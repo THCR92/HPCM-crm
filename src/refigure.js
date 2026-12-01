@@ -22,7 +22,7 @@ function bodyFromOrder(o) {
       return {
         order_item_id: i.order_item_id, product_id: i.product_id, color_id: i.color_id, pieces: i.pieces,
         length_in: i.length_in, width_in: i.width_in, unit_price: i.unit_price, description: i.description,
-        screw_option: i.screw_option, qbo_item_id: i.qbo_item_id, pitch: i.pitch,
+        screw_option: i.screw_option, qbo_item_id: i.qbo_item_id, pitch: i.pitch, rib: i.rib,
         dims: d ? { top_l: d[1], top_w: d[2], side_h: d[3] } : null,
       };
     }),

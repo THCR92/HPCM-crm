@@ -109,7 +109,7 @@ test('friendly errors for bad lines', async () => {
   const snap = await productId('PNL-SL-26');
   const cases = [
     [{ product_id: snap, pieces: 2, unit_price: 3.65 }, /needs a length/],
-    [{ product_id: snap, pieces: 2, length_in: 100, width_in: 24, unit_price: 3.65 }, /coverage must be between 16 and 18/],
+    [{ product_id: snap, pieces: 2, length_in: 100, width_in: 30, unit_price: 3.65 }, /coverage must be between 12 and 24/],
     [{ product_id: await productId('TRM-GUTTER'), pieces: 2, unit_price: null }, /needs a price/],
   ];
   for (const [item, pattern] of cases) {
@@ -211,15 +211,15 @@ test('colors are per supplier, and textured premiums price the line', async () =
     [`Charcoal (Sup A ${tag})`, `Charcoal (Sup B ${tag})`, `Copper (Sup A ${tag}, Metallic)`,
       `Crinkle Black (Sup B ${tag}, Textured)`]);
 
-  // The database applies the premium when a line is priced from the price list (3.65 x 1.12).
+  // The database applies the premium when a line is priced from the price list (5.65 x 1.12).
   const { rows: [c] } = await query(
     "INSERT INTO customers (display_name) VALUES ('Test ' || gen_random_uuid()) RETURNING customer_id");
   const { rows: [o] } = await query('INSERT INTO orders (customer_id) VALUES ($1) RETURNING order_id', [c.customer_id]);
   const { rows: [line] } = await query(`
     INSERT INTO order_items (order_id, product_id, color_id, pieces, length_in)
-    SELECT $1, product_id, $2, 1, 120 FROM products WHERE sku = 'PNL-SL-26' RETURNING unit_price`,
+    SELECT $1, product_id, $2, 1, 120 FROM products WHERE sku = 'PNL-PBR-26' RETURNING unit_price`,
   [o.order_id, rows[3].color_id]);
-  assert.strictEqual(line.unit_price, 4.09);
+  assert.strictEqual(line.unit_price, 6.33);
   const page = await (await fetch(`${base}/orders/new`)).text();
   assert.match(page, /Crinkle Black/);
 });
@@ -287,7 +287,7 @@ test('cut list: no prices; lines ticked done with date and initials; a changed l
   const form = (path, body) => fetch(base + path, { method: 'POST', body: new URLSearchParams(body), redirect: 'manual' });
   const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Cut List ' || gen_random_uuid()) RETURNING customer_id");
   const res = await post('/orders', { customer_id: c.customer_id, need_by: '2030-01-01', sections: [{ area: 'roof', items: [
-    { product_id: await productId('PNL-SL-26'), pieces: 4, length_in: 120, width_in: 18, unit_price: 3.65 }] }] });
+    { product_id: await productId('PNL-SL-26'), pieces: 4, length_in: 120, width_in: 18, unit_price: 3.65, rib: 'flat' }] }] });
   const id = Number((await res.json()).redirect.split('/').pop());
   const sheet = async () => {
     const page = await (await fetch(`${base}/orders/${id}`)).text();
@@ -784,14 +784,14 @@ test('screws: per-profile rules for through-fastener, nail flange and snap lock 
   const id_ = async (sku) => productId(sku);
   const [pbr, tuff, snap, nf] = await Promise.all(['PNL-PBR-26', 'PNL-TR-26', 'PNL-SL-26', 'PNL-NF-26'].map(id_));
   const [woodtite, long, selfDrill, panhead, clip] = await Promise.all(['SCR-10-1-5-WOODTITE-SCREWS',
-    'SCR-2-1-2IN-WOODTITE-SCREW-1', 'SCR-SD-125', 'SCR-PANHEAD-1', 'ACC-CLIP-15'].map(id_));
+    'SCR-2-1-2IN-WOODTITE-SCREW-1', 'SCR-SD-125', 'SCR-PANHEAD-1', 'ACC-CLIP-SL450-2H'].map(id_));
   const order = (extra = {}) => ({
     customer_id: c.customer_id, auto_screws: true, framing: 'wood', ...extra,
     sections: [
       { area: 'roof', items: [
         // 20 @ 16'8" x 36" = 10 squares -> 1000 screws (100 a square, Tyler 2026-11-30) -> 4 bags
         { product_id: pbr, color_id: red, pieces: 20, length_in: 200, unit_price: 5.65 },
-        // snap lock 10 @ 10': 5 every-2' spots each -> 50 clips + 100 panheads
+        // snap lock (SS450) 10 @ 10': 7 every-18" spots each -> 70 NT450 clips + 140 panheads (Tyler 2026-12-01)
         { product_id: snap, color_id: red, pieces: 10, length_in: 120, width_in: 16, unit_price: 3.65 },
         // nail flange 6 @ 10'10": 6 spots each (rounded up) -> 36 panheads
         { product_id: nf, color_id: red, pieces: 6, length_in: 130, width_in: 16, unit_price: 3.65 }] },
@@ -812,29 +812,29 @@ test('screws: per-profile rules for through-fastener, nail flange and snap lock 
   let rows = await screws();
   // Woodtite is $30 a bag (Tyler 2026-11-12, migration 053).
   assert.deepStrictEqual(rows.map((r) => [r.product_id, r.color_id, r.pieces, r.unit_price, r.is_auto]), [
-    [woodtite, red, 4, 30, true], [clip, null, 50, 0.55, true], [panhead, null, 1, 38, true], [woodtite, tan, 1, 30, true]]);
+    [woodtite, red, 4, 30, true], [clip, null, 70, 0.24, true], [panhead, null, 1, 38, true], [woodtite, tan, 1, 30, true]]);
   assert.match(rows[0].description, /^1000 screws: 10 squares x 100 per square, 250 per bag$/);
-  assert.match(rows[2].description, /^136 screws: 2 every 2' on 100' of panel \+ 1 every 2' on 65' of panel, 250 per bag$/);
+  assert.match(rows[2].description, /^176 screws: 2 every 18" on 100' of panel \+ 1 every 2' on 65' of panel, 250 per bag$/);
 
   // Longer screws on wood; self drilling on steel. Standing seam is the same on both.
   res = await post(`/orders/${id}`, order({ screw_length: '2 1/2"' }));
   assert.ok((await res.json()).ok);
   rows = await screws();
-  assert.deepStrictEqual(rows.map((r) => [r.product_id, r.pieces]), [[long, 4], [clip, 50], [panhead, 1], [long, 1]]);
+  assert.deepStrictEqual(rows.map((r) => [r.product_id, r.pieces]), [[long, 4], [clip, 70], [panhead, 1], [long, 1]]);
   const sectionId = rows[0].section_id;
   res = await post(`/orders/${id}`, order({ framing: 'steel', sections: [{ section_id: sectionId, area: 'other', label: 'Screws', auto: true, items: [] }] }));
   assert.ok((await res.json()).ok);
   rows = await screws();
-  assert.deepStrictEqual(rows.map((r) => [r.product_id, r.pieces, r.unit_price]), [[selfDrill, 4, 40], [clip, 50, 0.55], [panhead, 1, 38], [selfDrill, 1, 40]]);
+  assert.deepStrictEqual(rows.map((r) => [r.product_id, r.pieces, r.unit_price]), [[selfDrill, 4, 40], [clip, 70, 0.24], [panhead, 1, 38], [selfDrill, 1, 40]]);
   assert.strictEqual(rows[0].section_id, sectionId);
-  // Snap Lock every 18" (Tyler 2026-11-30): 10 @ 10' -> 7 spots each -> 70 clips + 140 panheads (+ 36 nail flange = 1 bag).
+  // Snap Lock every 2' instead: 10 @ 10' -> 5 spots each -> 50 clips + 100 panheads (+ 36 nail flange = 1 bag).
   const o18 = order({ framing: 'steel', sections: [{ section_id: sectionId, area: 'other', label: 'Screws', auto: true, items: [] }] });
-  o18.sections[0].items[1] = { ...o18.sections[0].items[1], screw_option: 'every 18"' };
+  o18.sections[0].items[1] = { ...o18.sections[0].items[1], screw_option: 'every 2\'' };
   res = await post(`/orders/${id}`, o18);
   assert.ok((await res.json()).ok);
   rows = await screws();
-  assert.deepStrictEqual(rows.map((r) => [r.product_id, r.pieces]), [[selfDrill, 4], [clip, 70], [panhead, 1], [selfDrill, 1]]);
-  assert.match(rows[2].description, /^176 screws: 2 every 18" on 100' of panel \+ 1 every 2' on 65' of panel, 250 per bag$/);
+  assert.deepStrictEqual(rows.map((r) => [r.product_id, r.pieces]), [[selfDrill, 4], [clip, 50], [panhead, 1], [selfDrill, 1]]);
+  assert.match(rows[2].description, /^136 screws: 2 every 2' on 100' of panel \+ 1 every 2' on 65' of panel, 250 per bag$/);
 
   // With it off, lines the form sends are kept as typed.
   res = await post(`/orders/${id}`, order({ auto_screws: false, sections: [{ area: 'other', label: 'Screws',
@@ -1467,7 +1467,7 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     // completing it sends it again.
     const res = await post('/orders', { customer_id: pulled.customer_id, need_by: '2030-01-01', job_name: 'Barn', po_number: 'PO-7',
       delivery_charge: 75, sections: [{ area: 'roof', items: [
-        { product_id: await productId('PNL-SL-26'), pieces: 10, length_in: 120, width_in: 18, unit_price: 3.65 }] }] });
+        { product_id: await productId('PNL-SL-26'), pieces: 10, length_in: 120, width_in: 18, unit_price: 3.65, rib: 'flat' }] }] });
     const id = Number((await res.json()).redirect.split('/').pop());
     await form(`/orders/${id}/status`, { status: 'confirmed' });
     await qbo.idle();
@@ -1554,7 +1554,7 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     // total with tax, on a Customer Deposit item in a Customer Deposits liability account.
     const dep = Number((await (await post('/orders', { customer_id: pulled.customer_id, need_by: '2030-01-01', job_name: 'Shop',
       sections: [{ area: 'roof', items: [
-        { product_id: await productId('PNL-SL-26'), pieces: 10, length_in: 120, width_in: 18, unit_price: 4 }] }] })).json()).redirect.split('/').pop());
+        { product_id: await productId('PNL-SL-26'), pieces: 10, length_in: 120, width_in: 18, unit_price: 4, rib: 'flat' }] }] })).json()).redirect.split('/').pop());
     const { rows: [dt] } = await query('SELECT o.order_number, t.grand_total FROM orders o JOIN v_order_totals t USING (order_id) WHERE order_id = $1', [dep]);
     assert.match(await (await fetch(`${base}/orders/${dep}`)).text(), /Send deposit invoice/);
     await form(`/orders/${dep}/qbo-deposit`, { deposit_pct: '50' });
@@ -1933,7 +1933,7 @@ test('length check photos can be turned off: an order completes without them', a
   try {
     const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('No Photos ' || gen_random_uuid()) RETURNING customer_id");
     const res = await post('/orders', { customer_id: c.customer_id, need_by: '2030-01-01', sections: [{ area: 'roof', items: [
-      { product_id: await productId('PNL-SL-26'), pieces: 2, length_in: 120, width_in: 18, unit_price: 3.65 }] }] });
+      { product_id: await productId('PNL-SL-26'), pieces: 2, length_in: 120, width_in: 18, unit_price: 3.65, rib: 'flat' }] }] });
     const id = Number((await res.json()).redirect.split('/').pop());
     await form(`/orders/${id}/status`, { status: 'confirmed' });
     await form(`/orders/${id}/status`, { status: 'completed' });
@@ -2424,6 +2424,38 @@ test('run on site is charged like delivery; standing seam and Board & Batten quo
   out = await (await post(`/orders/${out.order_id}`, order({ fulfillment: 'pickup' }))).json();
   assert.ok(out.ok, out.error);
   assert.strictEqual((await totals(out.order_id)).setup_charge, null);
+});
+
+test('standing seam by profile: each profile gets its own clips; the rib finish is needed before ordering', async () => {
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Seam ' || gen_random_uuid()) RETURNING customer_id");
+  const id_ = (sku) => productId(sku);
+  const [ss550, ss200, ss210, nt550, m2, panhead] = await Promise.all(['PNL-SL550-26', 'PNL-MS200-24', 'PNL-MS210-26',
+    'ACC-CLIP-SL550-20', 'ACC-CLIP-MF2-24', 'SCR-PANHEAD-1'].map(id_));
+  // Priced per sq ft of coil, like Board & Batten: the same coil price as SS450 of the gauge.
+  const { rows: prices } = await query(`SELECT p.sku, cp.unit_price, pp.coil_extra_in FROM products p JOIN v_current_prices cp USING (product_id)
+    JOIN panel_profiles pp USING (profile_id) WHERE p.sku IN ('PNL-SL-26', 'PNL-SL550-26', 'PNL-MS200-24', 'PNL-SL-24') ORDER BY p.sku`);
+  assert.deepStrictEqual(prices.map((r) => [r.sku, Number(r.unit_price), Number(r.coil_extra_in)]),
+    [['PNL-MS200-24', 3.5337, 5.813], ['PNL-SL-24', 3.5337, 4.375], ['PNL-SL-26', 2.8663, 4.375], ['PNL-SL550-26', 2.8663, 5.125]]);
+  const line = (pid, extra = {}) => ({ product_id: pid, pieces: 10, length_in: 120, width_in: 16, unit_price: 3.8, ...extra });
+  const order = (items) => ({ customer_id: c.customer_id, auto_screws: true, framing: 'wood', closures: 'none', accessories_checked: true,
+    sections: [{ area: 'roof', items }] });
+  const out = await (await post('/orders', order([line(ss550), line(ss200), line(ss210, { rib: 'striation' })]))).json();
+  assert.ok(out.ok, out.error);
+  const id = Number(out.redirect.split('/').pop());
+  const { rows } = await query(`SELECT product_id, pieces::int FROM order_items oi JOIN order_sections s USING (section_id)
+    WHERE oi.order_id = $1 AND s.is_auto ORDER BY line_no`, [id]);
+  // 10 @ 10' -> 7 spots every 18" each: SS550 70 NT550 clips + 140 panheads (1 bag); SS200 + SS210 140 M2 clips, no screws.
+  assert.deepStrictEqual(rows.map((r) => [r.product_id, r.pieces]), [[nt550, 70], [panhead, 1], [m2, 140]]);
+  // No finish picked on two lines: can't be ordered yet.
+  const setStatus = () => fetch(`${base}/orders/${id}/status`, { method: 'POST', redirect: 'manual',
+    body: new URLSearchParams({ status: 'confirmed', need_by: '2099-01-15' }) });
+  assert.match(decodeURIComponent((await setStatus()).headers.get('location')), /Pick Flat, Bead rib or Striations on Mechanical Seam 2" SS200 24 GA, Snap Lock 1.5" SS550 26 GA/);
+  await query("UPDATE order_items SET rib = 'bead' WHERE order_id = $1", [id]);
+  await setStatus();
+  assert.strictEqual((await query('SELECT status FROM orders WHERE order_id = $1', [id])).rows[0].status, 'confirmed');
+  assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /Bead rib/);
+  // The quote form has the pictures.
+  assert.match(await (await fetch(`${base}/orders/new`)).text(), /profiles\/ss200\.png/);
 });
 
 test('portal roles: Sales sends a quote, HPCM confirms it, a Manager places the order with its Need by date; the Admin runs the team', async () => {

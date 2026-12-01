@@ -74,6 +74,7 @@
       unit_price: it.unit_price ?? '',
       description: it.description || '',
       screw_option: it.screw_option || '',
+      rib: it.rib || '',
       pitch1: (it.pitch || '').split(' to ')[0].replace(':12', ''),
       pitch2: ((it.pitch || '').split(' to ')[1] || '').replace(':12', ''),
       ...dimsOf(it.dims),
@@ -171,11 +172,19 @@
   }
 
   // ----------------------------------------------------------------- render
+  // Standing seam by profile (Tyler 2026-12-01): snap lock and mechanical seam get their own groups.
+  const SEAM_GROUP = { snap_lock: 'Standing seam: snap lock', mechanical: 'Standing seam: mechanical' };
   function productOptions(selected) {
     const groups = {};
-    for (const p of products) (groups[p.category] ||= []).push(p);
-    return `<option value="">Pick a product…</option>${Object.entries(groups).map(([cat, list]) =>
-      `<optgroup label="${esc(CATEGORY[cat] || cat)}">${list.map((p) =>
+    for (const p of products) (groups[p.seam_type ? `seam_${p.seam_type}` : p.category] ||= []).push(p);
+    const label = (k) => (k.startsWith('seam_') ? SEAM_GROUP[k.slice(5)] : k === 'panel' ? 'Other panels' : CATEGORY[k] || k);
+    const keys = Object.keys(groups);
+    const at = keys.indexOf('panel') >= 0 ? keys.indexOf('panel') : 0;
+    const seams = keys.filter((k) => k.startsWith('seam_')).sort((a, b) => (a === 'seam_snap_lock' ? -1 : b === 'seam_snap_lock' ? 1 : 0));
+    const rest = keys.filter((k) => !k.startsWith('seam_'));
+    const order = [...rest.slice(0, at), ...seams, ...rest.slice(at)];
+    return `<option value="">Pick a product…</option>${order.map((cat) => [cat, groups[cat]]).map(([cat, list]) =>
+      `<optgroup label="${esc(label(cat))}">${list.map((p) =>
         `<option value="${p.id}" ${p.id === Number(selected) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</optgroup>`).join('')}`;
   }
   // The gauge a line's color has to come in: the product's gauge; trim with no gauge is 26 ga.
@@ -250,6 +259,15 @@
       Sides ${box('side_h', 'Side height, inches')}"</label>`;
   }
 
+  // Standing seam finish between the seams (Tyler 2026-12-01): flat, bead rib or striations.
+  const RIBS = [['flat', 'Flat'], ['bead', 'Bead rib'], ['striation', 'Striations']];
+  function ribHtml(row, p) {
+    if (!p || !p.seam_type) return '';
+    return `<label class="pitch-opt">Finish <select data-f="rib" class="${row.rib ? '' : 'missing'}" aria-label="Panel finish">
+      <option value="">Pick…</option>${RIBS.map(([v, l]) => `<option value="${v}" ${row.rib === v ? 'selected' : ''}>${l}</option>`).join('')}
+      </select></label>`;
+  }
+
   // Roof pitch for trim bent to it (Tyler 2026-11-12): one pitch, or two for a pitch break.
   function pitchHtml(row, p) {
     if (!p || !p.pitches) return '';
@@ -301,7 +319,9 @@
         <input class="in" data-f="inch" value="${esc(row.inch)}" aria-label="Inches"><span class="unit">"</span>
       </td>
       <td><select data-f="product_id" class="product" data-combo data-combo-next="select.color, .qty" aria-label="Item">${productOptions(row.product_id)}</select>
-        <input class="desc" data-f="description" value="${esc(row.description)}" placeholder="Note (optional)">${pitchHtml(row, p)}${dimsHtml(row, p)}${screwOptionHtml(row, p)}${filesHtml(row, p)}</td>
+        ${(!p || p.category === 'panel') && !(state.sections[si] && state.sections[si].extra)
+          ? '<button type="button" class="linkish small pick-panel" data-act="pick-panel">See panels with pictures</button>' : ''}
+        <input class="desc" data-f="description" value="${esc(row.description)}" placeholder="Note (optional)">${ribHtml(row, p)}${pitchHtml(row, p)}${dimsHtml(row, p)}${screwOptionHtml(row, p)}${filesHtml(row, p)}</td>
       <td>${p && p.no_color ? '<span class="muted small">No color</span>'
         : `<select data-f="color_id" class="color" data-combo data-combo-next=".width input, .price" aria-label="Color">${colorOptions(row.color_id, p)}</select>`}</td>
       <td class="width">${widthCell(row, p)}</td>
@@ -848,6 +868,7 @@
     else if (t.dataset.f) {
       const r = rowOf(t);
       r.row[t.dataset.f] = t.value;
+      if (t.dataset.f === 'rib') t.classList.toggle('missing', !t.value);
       if (t.dataset.f === 'product_id' || t.dataset.f === 'color_id') {
         onProductOrColor(r.row);
         const { s, i } = r.tr.dataset;
@@ -972,7 +993,59 @@
       dirty = true; recompute();
     }
     if (act === 'save') save(e.target);
+    if (act === 'pick-panel') {
+      const tr = e.target.closest('tr');
+      openPanelPicker(state.sections[si].items[Number(tr.dataset.i)], tr);
+    }
   });
+
+  // "See panels with pictures" (Tyler 2026-12-01): pick the profile from its picture, then the gauge.
+  function panelProfiles() {
+    const byId = new Map();
+    for (const p of products) {
+      if (p.category !== 'panel' || !p.profile_id) continue;
+      if (!byId.has(p.profile_id)) {
+        byId.set(p.profile_id, { id: p.profile_id, name: p.profile_name, picture: p.picture, blurb: p.blurb, seam: p.seam_type, items: [] });
+      }
+      byId.get(p.profile_id).items.push(p);
+    }
+    const list = [...byId.values()];
+    for (const pr of list) pr.items.sort((a, b) => (Number(a.gauge) || 0) - (Number(b.gauge) || 0));
+    return [['Standing seam: snap lock', list.filter((x) => x.seam === 'snap_lock')],
+      ['Standing seam: mechanical', list.filter((x) => x.seam === 'mechanical')],
+      ['Other panels', list.filter((x) => !x.seam)]].filter(([, l]) => l.length);
+  }
+  function openPanelPicker(row, tr) {
+    const groups = panelProfiles();
+    const box = document.createElement('div');
+    box.className = 'picker-backdrop';
+    const card = (pr) => `<div class="picker-card">
+        ${pr.picture ? `<img src="${esc(pr.picture)}" alt="${esc(pr.name)}" loading="lazy">` : '<div class="picker-nopic">No picture yet</div>'}
+        <strong>${esc(pr.name)}</strong>${pr.blurb ? `<span class="muted small">${esc(pr.blurb)}</span>` : ''}
+        <span class="picker-gauges">${pr.items.map((p) => `<button type="button" class="btn small ${Number(row.product_id) === p.id ? 'primary' : ''}"
+          data-pick="${p.id}">${p.gauge ? `${esc(p.gauge)} ga` : esc(p.name)}</button>`).join('')}</span></div>`;
+    box.innerHTML = `<div class="picker" role="dialog" aria-label="Pick a panel">
+      <div class="picker-head"><strong>Pick a panel, then its gauge</strong>
+        <button type="button" class="icon" data-close title="Close">✕</button></div>
+      ${groups.map(([title, list]) => `<h3>${esc(title)}</h3><div class="picker-grid">${list.map(card).join('')}</div>`).join('')}
+    </div>`;
+    const close = () => { box.remove(); document.removeEventListener('keydown', onKey); };
+    const onKey = (e) => { if (e.key === 'Escape') close(); };
+    box.addEventListener('click', (e) => {
+      if (e.target === box || e.target.closest('[data-close]')) return close();
+      const b = e.target.closest('[data-pick]');
+      if (!b) return;
+      row.product_id = b.dataset.pick;
+      onProductOrColor(row);
+      dirty = true;
+      const { s, i } = tr.dataset;
+      tr.outerHTML = rowHtml(row, s, i);
+      close();
+      recompute();
+    });
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(box);
+  }
 
   // Enter in a line adds the next line (like moving down the cut sheet).
   root.addEventListener('keydown', (e) => {
@@ -1011,6 +1084,7 @@
           description: row.description,
           screw_option: row.screw_option || null,
           ckey: row.ckey,
+          rib: row.rib || null,
           pitch: [row.pitch1, row.pitch2].map((x) => String(x || '').trim()).filter(Boolean).map((x) => `${x}:12`).join(' to ') || null,
           dims: { top_l: row.top_l, top_w: row.top_w, side_h: row.side_h },
         });

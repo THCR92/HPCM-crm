@@ -79,6 +79,7 @@ async function loadOrder(id) {
            EXISTS (SELECT 1 FROM order_attachments a WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof) AS has_drawing, p.gauge_id AS product_gauge_id, p.girth_in AS product_girth_in,
            p.flat_extra_in AS product_flat_extra,
            (SELECT pp.coil_extra_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS coil_extra,
+           (SELECT pp.seam_type FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS seam_type,
            g.gauge,
            -- The color without its coil supplier, on the cut sheet too (Tyler 2026-11-05).
            col.name || CASE WHEN col.finish <> 'smooth' THEN ' (' || col.finish_label || ')' ELSE '' END AS color_name,
@@ -118,6 +119,7 @@ async function loadCatalog() {
            p.flat_extra_in AS flat_extra, p.price_per_flat_in AS rate, cp.unit_price AS price,
            pp.coverage_width_in AS cov, pp.min_coverage_in AS cov_min, pp.max_coverage_in AS cov_max, pp.coil_extra_in AS coil_extra,
            pp.fastening::text AS fastening, p.profile_id, pp.name AS profile_name, g.gauge,
+           pp.seam_type, pp.picture, pp.blurb,
            pp.closure_product_id AS closure_id, pp.outer_closure_product_id AS outer_closure_id, pp.vented_closure_product_id AS vented_closure_id
     FROM products p
     LEFT JOIN v_current_prices cp USING (product_id)
@@ -246,6 +248,10 @@ function parseHeader(b) {
   };
 }
 
+// Standing seam finish between the seams (Tyler 2026-12-01): New Tech rib rollers RR1 and RR6.
+const RIBS = { flat: 'Flat', bead: 'Bead rib', striation: 'Striations' };
+const ribText = (i) => (i.rib ? RIBS[i.rib] : '');
+
 // Roof pitch on a line (Tyler 2026-11-12): "4:12", or "4:12 to 1:12" for a pitch break.
 // Takes "4", "4:12" or "4/12" for each pitch. Blank is allowed on a quote.
 const PITCH = /^(\d{1,2}(?:\.\d{1,2})?)(?:\s*[:/]\s*12)?$/;
@@ -323,6 +329,8 @@ function parseSections(b, productsById) {
         qbo_item_id: text(it.qbo_item_id),
         pitch: p.pitches ? parsePitch(it.pitch, p.pitches, `${where(ii + 1)}: ${p.name}`) : null,
         dims: p.needs_dims ? parseDims(it.dims, `${where(ii + 1)}: ${p.name}`) : null,
+        // Standing seam rib finish (Tyler 2026-12-01); blank is allowed on a quote.
+        rib: p.seam_type && RIBS[it.rib] ? it.rib : null,
         // The form's key for the line, so files picked on it can follow it once it's saved.
         ckey: text(it.ckey, 40),
       };
@@ -407,7 +415,7 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
   const { rows: prodRows } = await query(`
     SELECT p.product_id AS id, p.name, p.category, p.pricing_unit AS unit, p.taxable, p.max_length_in,
            p.needs_pitch AS pitches, p.girth_in AS girth, p.no_color, p.needs_dims, p.price_per_flat_in AS rate, p.profile_id, pp.name AS profile_name, pp.coverage_width_in AS cov,
-           pp.fastening::text AS fastening, p.standard_length_in,
+           pp.fastening::text AS fastening, pp.seam_type, p.standard_length_in,
            pp.closure_product_id AS closure_id, pp.outer_closure_product_id AS outer_closure_id, pp.vented_closure_product_id AS vented_closure_id, cp.unit_price AS price
     FROM products p LEFT JOIN panel_profiles pp USING (profile_id) LEFT JOIN v_current_prices cp USING (product_id)`);
   // Figured screws and closures carry the customer's type premium, like the other lines.
@@ -512,7 +520,7 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
       for (const it of s.items) {
         lineNo += 1;
         const vals = [sectionId, lineNo, it.product.id, it.color_id, it.pieces, it.length_in,
-          it.width_in, it.unit_price, it.description, it.screw_option, !!it.is_added, it.qbo_item_id || null, it.pitch || null, it.dims || null];
+          it.width_in, it.unit_price, it.description, it.screw_option, !!it.is_added, it.qbo_item_id || null, it.pitch || null, it.dims || null, it.rib || null];
         let itemId = it.order_item_id;
         if (itemId) {
           const r = await db.query(`
@@ -521,7 +529,7 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
                    width_in = COALESCE($7, (SELECT pp.coverage_width_in FROM products p
                                             JOIN panel_profiles pp USING (profile_id)
                                             WHERE p.product_id = $3)),
-                   unit_price = $8, description = $9, screw_option = $10, is_added = $11, pitch = $13, dims = $14,
+                   unit_price = $8, description = $9, screw_option = $10, is_added = $11, pitch = $13, dims = $14, rib = $15,
                    -- The QuickBooks item a line came from stays with it while it's the same product.
                    qbo_item_id = CASE WHEN oi.product_id = $3 THEN COALESCE($12, oi.qbo_item_id) ELSE $12 END,
                    pricing_unit = p.pricing_unit, taxable = p.taxable,
@@ -531,15 +539,15 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
                    width_add_in = CASE WHEN p.pricing_unit = 'each' AND $7::numeric IS NOT NULL
                                        THEN (fn_sized_trim_basis(p.product_id, $7::numeric)).width_add END
             FROM products p
-            WHERE p.product_id = $3 AND oi.order_item_id = $15 AND oi.order_id = $16`,
+            WHERE p.product_id = $3 AND oi.order_item_id = $16 AND oi.order_id = $17`,
           [...vals, itemId, orderId]);
           if (!r.rowCount) itemId = null;
         }
         if (!itemId) {
           const { rows: [r] } = await db.query(`
             INSERT INTO order_items (order_id, section_id, line_no, product_id, color_id, pieces,
-                                     length_in, width_in, unit_price, description, screw_option, is_added, qbo_item_id, pitch, dims)
-            VALUES ($15, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING order_item_id`, [...vals, orderId]);
+                                     length_in, width_in, unit_price, description, screw_option, is_added, qbo_item_id, pitch, dims, rib)
+            VALUES ($16, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING order_item_id`, [...vals, orderId]);
           itemId = r.order_item_id;
         }
         if (keys && it.ckey) keys[it.ckey] = itemId;
@@ -778,6 +786,12 @@ router.post('/:id(\\d+)/status', async (req, res) => {
       WHERE oi.order_id = $1 AND p.needs_pitch > 0 AND oi.pitch IS NULL ORDER BY oi.line_no`, [req.params.id]);
     if (noPitch.length) {
       return res.redirect(`${back}?status_error=${encodeURIComponent(`Enter the roof pitch on ${[...new Set(noPitch.map((r) => r.name))].join(', ')} (edit the quote) before approving.`)}`);
+    }
+    // Standing seam needs its rib finish (Tyler 2026-12-01).
+    const { rows: noRib } = await query(`SELECT DISTINCT p.name FROM order_items oi JOIN products p USING (product_id)
+      JOIN panel_profiles pp USING (profile_id) WHERE oi.order_id = $1 AND pp.seam_type IS NOT NULL AND oi.rib IS NULL ORDER BY p.name`, [req.params.id]);
+    if (noRib.length) {
+      return res.redirect(`${back}?status_error=${encodeURIComponent(`Pick Flat, Bead rib or Striations on ${noRib.map((r) => r.name).join(', ')} (edit the quote) before approving.`)}`);
     }
     // Made-to-fit items (chimney caps) need their size and a drawing on the line.
     const { rows: noDims } = await query(`SELECT p.name, oi.dims IS NULL AS no_size FROM order_items oi JOIN products p USING (product_id)
@@ -1019,7 +1033,7 @@ function customerSheet(o, { linePrices = true, totals = true,
           ${linePrices ? html`<th class="num">Price each</th><th class="num">Amount</th>` : ''}</tr></thead>
         <tbody>${sec.items.map((i) => html`
           <tr><td class="num">${num(i.pieces)}</td><td>${i.length_display}</td>
-          <td>${i.product_name}${i.pitch ? ` (pitch ${i.pitch})` : ''}${i.dims ? ` (${i.dims})` : ''}${i.description ? html`<div class="muted small">${i.description}</div>` : ''}</td>
+          <td>${i.product_name}${i.rib ? ` (${ribText(i)})` : ''}${i.pitch ? ` (pitch ${i.pitch})` : ''}${i.dims ? ` (${i.dims})` : ''}${i.description ? html`<div class="muted small">${i.description}</div>` : ''}</td>
           <td>${i.customer_color}</td><td>${sizeCol(i, { shop: false })}</td>
           ${linePrices ? html`<td class="num">${money(i.pieces ? i.line_total / i.pieces : i.line_total)}</td>
           <td class="num">${money(i.line_total)}</td>` : ''}</tr>
@@ -1251,7 +1265,7 @@ router.get('/:id(\\d+)', async (req, res) => {
           <th>Width</th><th class="done-col">Done</th></tr></thead>
         <tbody>${s.items.length ? s.items.map((i) => html`
           <tr class="${i.done_at ? 'line-done' : ''}"><td class="num">${num(i.pieces)}</td><td>${i.length_display}</td>
-          <td>${i.product_name}${i.pitch ? html` <strong class="pitch">Pitch ${i.pitch}</strong>` : i.needs_pitch ? html` <strong class="pitch missing-pitch">Pitch: ____</strong>` : ''}${i.dims ? html` <strong class="pitch">${i.dims}</strong>` : i.needs_dims ? html` <strong class="pitch missing-pitch">Size: top ____ x ____, sides ____</strong>` : ''}${i.description ? html`<div class="muted small">${i.description}</div>` : ''}
+          <td>${i.product_name}${i.rib ? html` <strong class="pitch">${ribText(i)}</strong>` : i.seam_type ? html` <strong class="pitch missing-pitch">Flat / Bead / Striation: ____</strong>` : ''}${i.pitch ? html` <strong class="pitch">Pitch ${i.pitch}</strong>` : i.needs_pitch ? html` <strong class="pitch missing-pitch">Pitch: ____</strong>` : ''}${i.dims ? html` <strong class="pitch">${i.dims}</strong>` : i.needs_dims ? html` <strong class="pitch missing-pitch">Size: top ____ x ____, sides ____</strong>` : ''}${i.description ? html`<div class="muted small">${i.description}</div>` : ''}
             ${i.attachments.length ? html`<div class="small">📎 Drawing below</div>` : ''}</td>
           <td>${i.gauge || ''}</td><td>${i.color_name}</td><td>${sizeCol(i)}</td>
           <td class="done-col">${doneCell(o, i)}</td></tr>${lineDrawings(o, i)}`)
