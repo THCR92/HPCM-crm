@@ -936,8 +936,8 @@ test('closures: 1 inside and 1 outside per PBR or Tuff Rib panel; vented or none
   assert.deepStrictEqual(rows.map((r) => [r.product_id, r.pieces, r.label]),
     [[pbrIn, 25, 'Closures'], [pbrOut, 25, 'Closures'], [tuffIn, 10, 'Closures'], [tuffOut, 10, 'Closures']]); // sold in 5s
   assert.strictEqual(rows[0].unit_price, await price(pbrIn));
-  assert.strictEqual(rows[0].description, 'Inside: 1 for each of 24 PBR/R Panel pieces; 24 rounded up to sell in 5s');
-  assert.strictEqual(rows[1].description, 'Outside: 1 for each of 24 PBR/R Panel pieces; 24 rounded up to sell in 5s');
+  assert.strictEqual(rows[0].description, 'Inside: 1 for each of 24 PBR Panel pieces; 24 rounded up to sell in 5s');
+  assert.strictEqual(rows[1].description, 'Outside: 1 for each of 24 PBR Panel pieces; 24 rounded up to sell in 5s');
   const { rows: [o] } = await query('SELECT closures, accessories_checked FROM orders WHERE order_id = $1', [id]);
   assert.deepStrictEqual([o.closures, o.accessories_checked], ['standard', true]);
 
@@ -2845,4 +2845,31 @@ test('discount as a percent of the materials or a dollar amount (Tyler 2026-12-0
   assert.deepStrictEqual([d.discount_pct, Number(d.discount_amount)], [null, 7]);
   out = await (await post('/orders', order({ discount_pct: 150 }))).json();
   assert.match(out.error, /percent must be from 0 to 100/);
+});
+
+test('price list shows items that differ only by gauge as one item with a row per gauge (Tyler 2026-12-02)', async () => {
+  const page = await (await fetch(`${base}/products`)).text();
+  assert.match(page, /class="fam-head"><td colspan="6"><strong>Locking Fascia<\/strong>\s*<span class="muted small">4 gauges/);
+  assert.match(page, /<strong>20 ga<\/strong><div class="muted small">TRM-LOCKING-FACIA-20/);
+});
+
+test('item settings add a gauge with its own price, and hide one (Tyler 2026-12-02)', async () => {
+  const { rows: [p] } = await query("SELECT product_id FROM products WHERE sku = 'PNL-R-26'");
+  const form = (o) => new URLSearchParams(o);
+  let r = await fetch(`${base}/admin/products/${p.product_id}`);
+  assert.match(await r.text(), /Gauges of R Panel/);
+  await query("DELETE FROM products WHERE name = 'R Panel 29 GA'");
+  r = await fetch(`${base}/admin/products/${p.product_id}/gauges`, { method: 'POST', body: form({ gauge: '29', price: '4.25' }), redirect: 'manual' });
+  assert.strictEqual(r.status, 302);
+  const { rows: [n] } = await query(`SELECT p.product_id, p.name, p.active, g.gauge, cp.unit_price FROM products p JOIN gauges g USING (gauge_id)
+    LEFT JOIN v_current_prices cp USING (product_id) WHERE p.name = 'R Panel 29 GA'`);
+  assert.deepStrictEqual([n.gauge, Number(n.unit_price), n.active], [29, 4.25, true]);
+  await fetch(`${base}/admin/products/${p.product_id}/gauges/${n.product_id}`, { method: 'POST', body: form({ active: '0' }), redirect: 'manual' });
+  assert.strictEqual((await query('SELECT active FROM products WHERE product_id = $1', [n.product_id])).rows[0].active, false);
+  // Trim priced by the inch: the new gauge's rate.
+  const { rows: [f] } = await query("SELECT product_id FROM products WHERE sku = 'TRM-FACIA'");
+  await query("DELETE FROM products WHERE sku LIKE 'TRM-FACIA-28%'");
+  await fetch(`${base}/admin/products/${f.product_id}/gauges`, { method: 'POST', body: form({ gauge: '28', price: '3.10' }), redirect: 'manual' });
+  const { rows: [t] } = await query("SELECT price_per_flat_in FROM products WHERE name = 'Fascia 28 GA'");
+  assert.strictEqual(Number(t.price_per_flat_in), 3.1);
 });

@@ -1,5 +1,6 @@
 // Admin dashboard: one place for users, prices and tax, products, colors and suppliers.
 const { query, tx } = require('../db');
+const GaugeFamily = require('../gauge-family');
 const { html, layout, money, num } = require('../html');
 const { need } = require('../auth');
 const mail = require('../mail');
@@ -167,8 +168,43 @@ router.get('/admin/products', need('catalog'), async (req, res) => {
 // Where to go after saving: back to the Price list when the form was opened from there.
 const backTo = (b) => (b && b.back === 'products' ? '/products?saved=1' : '/admin/products?saved=1');
 
+// The other gauges of this item (Tyler 2026-12-02): add one, or hide one from new quotes.
+async function gaugesCard(p) {
+  if (!p.product_id || !GaugeFamily.METAL.includes(p.category)) return '';
+  const { rows: all } = await query(`SELECT p.product_id, p.name, p.category, p.active, p.price_per_flat_in, cp.unit_price,
+      (SELECT g.gauge FROM gauges g WHERE g.gauge_id = p.gauge_id) AS gauge
+    FROM products p LEFT JOIN v_current_prices cp USING (product_id) WHERE p.category = $1`, [p.category]);
+  const key = GaugeFamily.familyKey(p);
+  const fam = all.filter((r) => GaugeFamily.familyKey(r) === key)
+    .sort((a, b) => (GaugeFamily.gaugeOf(b) || 0) - (GaugeFamily.gaugeOf(a) || 0));
+  const have = fam.map(GaugeFamily.gaugeOf);
+  const { rows: gauges } = await query('SELECT gauge FROM gauges ORDER BY gauge DESC');
+  const open = gauges.map((g) => g.gauge).filter((g) => !have.includes(g));
+  const rate = Number(p.price_per_flat_in) > 0;
+  return html`
+    <div class="card" style="max-width:760px">
+      <h2>Gauges of ${GaugeFamily.familyName(p)}</h2>
+      <p class="muted small">Quotes show this as one item with a Gauge box. Each gauge has its own price on the Price list.</p>
+      <table class="list"><tbody>${fam.map((r) => html`<tr class="${r.active ? '' : 'inactive'}">
+        <td><strong>${GaugeFamily.gaugeOf(r) || '?'} ga</strong> <span class="muted small">${r.name}</span></td>
+        <td class="num">${Number(r.price_per_flat_in) > 0 ? `${money(r.price_per_flat_in)} per flat inch` : r.unit_price !== null ? money(r.unit_price) : '—'}</td>
+        <td>${r.active ? 'On quotes' : 'Hidden'}</td>
+        <td>${r.product_id === p.product_id ? html`<span class="muted small">this one</span>` : html`<a href="/admin/products/${r.product_id}">edit</a>`}</td>
+        <td><form method="post" action="/admin/products/${p.product_id}/gauges/${r.product_id}" class="inline">
+          <input type="hidden" name="active" value="${r.active ? '0' : '1'}">
+          <button class="btn small">${r.active ? 'Hide from quotes' : 'Show on quotes'}</button></form></td></tr>`)}
+      </tbody></table>
+      ${open.length ? html`<form method="post" action="/admin/products/${p.product_id}/gauges" class="form-row">
+        <label>Add gauge<select name="gauge">${open.map((g) => html`<option value="${g}">${g} ga</option>`)}</select></label>
+        <label>${rate ? 'Price per inch of flat width ($)' : 'Price ($)'}<input name="price" type="number" step="0.0001" min="0"
+          placeholder="${rate ? 'e.g. 4.40' : 'blank = enter it on each quote'}" ${rate ? 'required' : ''}></label>
+        <button class="btn">Add gauge</button></form>` : ''}
+    </div>`;
+}
+
 async function productForm(res, p, error, back) {
   const { rows: profiles } = await query('SELECT profile_id, name FROM panel_profiles ORDER BY name');
+  const gaugeCard = await gaugesCard(p);
   const { rows: gauges } = await query('SELECT gauge_id, gauge FROM gauges ORDER BY gauge');
   const isNew = !p.product_id;
   const opt = (v, cur, label) => html`<option value="${v}" ${String(v) === String(cur ?? '') ? 'selected' : ''}>${label}</option>`;
@@ -213,6 +249,7 @@ async function productForm(res, p, error, back) {
       <div class="span2 actions"><button class="btn primary">${isNew ? 'Add product' : 'Save'}</button>
         <a class="btn" href="${back === 'products' ? '/products' : '/admin/products'}">Cancel</a></div>
     </form>
+    ${gaugeCard}
     ${isNew ? '' : html`<p class="muted">Change the price on the <a href="/products">Price list</a> page so the price history is kept.
       Screws for this product: <a href="/admin/screws?for=${p.category === 'panel' && p.profile_id ? `p:${p.profile_id}` : `i:${p.product_id}`}">screw rules</a>.</p>
     <form method="post" action="/admin/products/${p.product_id}/remove"
@@ -320,6 +357,48 @@ router.post('/admin/products/:id(\\d+)', need('catalog'), async (req, res) => {
     return productForm(res, p, msg, req.body.back);
   }
   res.redirect(backTo(req.body));
+});
+
+// Add a gauge: a copy of this item in that gauge, with its own price (Tyler 2026-12-02).
+router.post('/admin/products/:id(\\d+)/gauges', need('catalog'), async (req, res) => {
+  const { rows: [p] } = await query(`SELECT p.*, cp.unit_price FROM products p LEFT JOIN v_current_prices cp USING (product_id)
+    WHERE p.product_id = $1`, [req.params.id]);
+  if (!p) return res.status(404).send('Product not found');
+  const { rows: [g] } = await query('SELECT gauge_id, gauge FROM gauges WHERE gauge = $1', [Number(req.body.gauge) || 0]);
+  if (!g) return res.status(400).send('Pick a gauge');
+  const price = optNum(req.body.price);
+  if (price !== null && !(price >= 0)) return res.status(400).send('Enter a valid price');
+  const rate = Number(p.price_per_flat_in) > 0;
+  if (rate && !(price > 0)) return res.status(400).send('Enter the price per inch of flat width');
+  const name = `${GaugeFamily.familyName(p)} ${g.gauge} GA`;
+  let sku = `${p.sku.replace(/-?\d{2}(GA)?$/i, '')}-${g.gauge}`;
+  if ((await query('SELECT 1 FROM products WHERE sku = $1', [sku])).rows.length) sku = `${sku}-${Date.now() % 100000}`;
+  const copy = ['category', 'pricing_unit', 'profile_id', 'trim_type_id', 'is_cut_to_length', 'standard_length_in', 'pack_size',
+    'taxable', 'income_account', 'girth_in', 'max_length_in', 'flat_extra_in', 'track_stock', 'stock_by_color', 'is_rental',
+    'bundle_size', 'needs_pitch', 'no_color', 'needs_dims', 'needs_drawing'];
+  // List price: the per-piece price at the same flat width when priced by the inch.
+  const list = rate ? (p.unit_price !== null ? Math.round((Number(p.unit_price) / Number(p.price_per_flat_in)) * price * 100) / 100 : null) : price;
+  await tx(async (db) => {
+    const { rows: [r] } = await db.query(`INSERT INTO products (sku, name, qbo_item_name, gauge_id, price_per_flat_in, price_varies, ${copy.join(', ')})
+      SELECT $2, $3, $3, $4, $5, $6, ${copy.join(', ')} FROM products WHERE product_id = $1 RETURNING product_id`,
+    [p.product_id, sku, name, g.gauge_id, rate ? price : null, list === null]);
+    if (list !== null) {
+      await db.query(`INSERT INTO product_prices (product_id, unit_price, effective_from, source)
+        VALUES ($1, $2, current_date, 'Gauge added in CRM')`, [r.product_id, list]);
+    }
+    // The item it was copied from had no gauge (e.g. plain trim, which is 26 ga): it is the 26 ga one now.
+    if (!p.gauge_id && GaugeFamily.gaugeOf(p) === 26 && !GaugeFamily.GA_RE.test(p.name)) {
+      await db.query(`UPDATE products SET name = name || ' 26 GA', qbo_item_name = COALESCE(qbo_item_name, name),
+        gauge_id = (SELECT gauge_id FROM gauges WHERE gauge = 26) WHERE product_id = $1`, [p.product_id]);
+    }
+  });
+  res.redirect(`/admin/products/${p.product_id}`);
+});
+
+// Hide a gauge from new quotes, or show it again.
+router.post('/admin/products/:id(\\d+)/gauges/:pid(\\d+)', need('catalog'), async (req, res) => {
+  await query('UPDATE products SET active = $2 WHERE product_id = $1', [req.params.pid, req.body.active === '1']);
+  res.redirect(`/admin/products/${req.params.id}`);
 });
 
 // Delete if no order or stock uses it; otherwise hide it from new quotes.

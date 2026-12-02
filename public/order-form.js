@@ -190,7 +190,13 @@
   const SEAM_GROUP = { snap_lock: 'Standing seam: snap lock', mechanical: 'Standing seam: mechanical' };
   function productOptions(selected) {
     const groups = {};
-    for (const p of products) (groups[p.seam_type ? `seam_${p.seam_type}` : p.category] ||= []).push(p);
+    // One entry per item; its gauges are picked in the Gauge box (Tyler 2026-12-02).
+    const sel = productById.get(Number(selected));
+    for (const p of products) {
+      const fam = familyOf(p);
+      if (fam.length > 1 && p !== (sel && familyOf(sel) === fam ? sel : fam.main)) continue;
+      (groups[p.seam_type ? `seam_${p.seam_type}` : p.category] ||= []).push(p);
+    }
     const label = (k) => (k.startsWith('seam_') ? SEAM_GROUP[k.slice(5)] : k === 'panel' ? 'Other panels' : CATEGORY[k] || k);
     const keys = Object.keys(groups);
     const at = keys.indexOf('panel') >= 0 ? keys.indexOf('panel') : 0;
@@ -199,10 +205,45 @@
     const order = [...rest.slice(0, at), ...seams, ...rest.slice(at)];
     return `<option value="">Pick a product…</option>${order.map((cat) => [cat, groups[cat]]).map(([cat, list]) =>
       `<optgroup label="${esc(label(cat))}">${list.map((p) =>
-        `<option value="${p.id}" ${p.id === Number(selected) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</optgroup>`).join('')}`;
+        `<option value="${p.id}" ${p.id === Number(selected) ? 'selected' : ''}>${esc(familyOf(p).length > 1 ? familyName(p) : p.name)}</option>`).join('')}</optgroup>`).join('')}`;
   }
   // The gauge a line's color has to come in: the product's gauge; trim with no gauge is 26 ga.
   const lineGauge = (p) => (!p ? null : Number(p.gauge) || (['trim', 'custom_trim'].includes(p.category) ? 26 : null));
+  // Items that differ only by gauge ("Tuff Rib Panel 26 GA", "... 29 GA") are one item with a
+  // Gauge box (Tyler 2026-12-02). Each gauge stays its own product with its own price.
+  const GA_RE = /\s*\b(\d{2})\s*GA\b\.?/i;
+  const METAL = ['panel', 'trim', 'custom_trim', 'downspout', 'flat_sheet'];
+  const familyName = (p) => (METAL.includes(p.category) ? p.name.replace(GA_RE, ' ').replace(/\s{2,}/g, ' ').trim() : p.name);
+  const gaugeOf = (p) => (!METAL.includes(p.category) ? null
+    : Number(p.gauge) || (GA_RE.exec(p.name) ? Number(GA_RE.exec(p.name)[1]) : lineGauge(p)));
+  let famCache = null;
+  function familyOf(p) {
+    if (!famCache || famCache.list !== products) {
+      const byKey = new Map();
+      for (const x of products) {
+        const k = METAL.includes(x.category) ? `${x.category}|${familyName(x).toLowerCase()}` : `id|${x.id}`;
+        if (!byKey.has(k)) byKey.set(k, []);
+        byKey.get(k).push(x);
+      }
+      const map = new Map();
+      for (const fam of byKey.values()) {
+        fam.sort((a, b) => (gaugeOf(a) || 99) - (gaugeOf(b) || 99));
+        fam.main = fam.find((x) => gaugeOf(x) === 26) || fam[0];
+        for (const x of fam) map.set(x.id, fam);
+      }
+      famCache = { list: products, map };
+    }
+    return famCache.map.get(p.id) || Object.assign([p], { main: p });
+  }
+  function gaugeHtml(p) {
+    if (!p) return '';
+    const fam = familyOf(p);
+    if (fam.length > 1) {
+      return `<select data-f="gauge_pick" class="gauge-pick" aria-label="Gauge">${fam.map((x) =>
+        `<option value="${x.id}" ${x.id === p.id ? 'selected' : ''}>${gaugeOf(x) ? `${gaugeOf(x)} ga` : esc(x.name)}</option>`).join('')}</select>`;
+    }
+    return gaugeOf(p) ? `<span class="muted small gauge-one">${gaugeOf(p)} ga</span>` : '';
+  }
   const madeIn = (c, gauge) => !gauge || !c.gauges || !c.gauges.length || c.gauges.map(Number).includes(gauge);
 
   // Grouped by supplier: the same color name from two suppliers is a different color. Only the
@@ -332,7 +373,7 @@
         <input class="ft" data-f="ft" inputmode="numeric" value="${esc(row.ft)}" placeholder="${lenPlaceholder}" aria-label="Feet" ${needsLength ? 'required' : ''}><span class="unit">'</span>
         <input class="in" data-f="inch" value="${esc(row.inch)}" aria-label="Inches"><span class="unit">"</span>
       </td>
-      <td><select data-f="product_id" class="product" data-combo data-combo-next="select.color, .qty" aria-label="Item">${productOptions(row.product_id)}</select>
+      <td><select data-f="product_id" class="product" data-combo data-combo-next="select.color, .qty" aria-label="Item">${productOptions(row.product_id)}</select>${gaugeHtml(p)}
         ${(!p || p.category === 'panel') && !(state.sections[si] && state.sections[si].extra)
           ? '<button type="button" class="linkish small pick-panel" data-act="pick-panel">See panels with pictures</button>' : ''}
         <input class="desc" data-f="description" value="${esc(row.description)}" placeholder="Note (optional)">${ribHtml(row, p)}${pitchHtml(row, p)}${dimsHtml(row, p)}${screwOptionHtml(row, p)}${filesHtml(row, p)}</td>
@@ -892,6 +933,8 @@
     else if (t.dataset.sf) state.sections[t.closest('fieldset').dataset.s][t.dataset.sf] = t.value;
     else if (t.dataset.f) {
       const r = rowOf(t);
+      // Picking a gauge picks that gauge's item.
+      if (t.dataset.f === 'gauge_pick') { t.dataset.f = 'product_id'; }
       r.row[t.dataset.f] = t.value;
       if (t.dataset.f === 'rib') t.classList.toggle('missing', !t.value);
       if (t.dataset.f === 'product_id' || t.dataset.f === 'color_id') {

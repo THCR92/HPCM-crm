@@ -3,6 +3,7 @@ const { query } = require('../db');
 const { html, layout, money, num, date, UNIT_LABEL } = require('../html');
 const { can, need } = require('../auth');
 const CustomerTypes = require('../customer-types');
+const { byFamily } = require('../gauge-family');
 
 const router = require('../async-router')();
 
@@ -16,6 +17,7 @@ const CATEGORY_LABEL = {
 router.get('/products', need('prices'), async (req, res) => {
   const { rows } = await query(`
     SELECT p.product_id, p.sku, p.name, p.category, p.pricing_unit, p.price_varies,
+           (SELECT g.gauge FROM gauges g WHERE g.gauge_id = p.gauge_id) AS gauge,
            p.standard_length_in, p.girth_in, p.flat_extra_in, pp.coil_extra_in AS coil_extra, pp.coverage_width_in AS cov,
            cp.unit_price, cp.effective_from
     FROM products p LEFT JOIN v_current_prices cp USING (product_id) LEFT JOIN panel_profiles pp USING (profile_id)
@@ -24,7 +26,7 @@ router.get('/products', need('prices'), async (req, res) => {
   const { rows: [setup] } = await query("SELECT value FROM app_settings WHERE key = 'machine_setup_fee'");
   const premiums = await CustomerTypes.premiums();
   const groups = {};
-  for (const r of rows) (groups[r.category] ||= []).push(r);
+  for (const r of byFamily(rows)) (groups[r.category] ||= []).push(r);
   const edit = can('catalog');
   res.send(layout({
     title: 'Price list', active: '/products',
@@ -71,7 +73,9 @@ router.get('/products', need('prices'), async (req, res) => {
       <table class="list">
         <thead><tr><th>Product</th><th>Unit</th>${cut ? html`<th>Flat width</th>` : ''}<th class="num">Price</th><th>Since</th><th></th></tr></thead>
         <tbody>${items.map((p) => html`
-          <tr><td>${p.name}<div class="muted small">${p.sku}${edit ? html` · <a href="/admin/products/${p.product_id}?back=products">edit</a>
+          ${p.famHead ? html`<tr class="fam-head"><td colspan="${cut ? 6 : 5}"><strong>${p.famName}</strong>
+            <span class="muted small">${p.famSize} gauges</span></td></tr>` : ''}
+          <tr class="${p.famName ? 'fam-member' : ''}"><td>${p.famName ? html`<strong>${p.famGauge} ga</strong>` : p.name}<div class="muted small">${p.sku}${edit ? html` · <a href="/admin/products/${p.product_id}?back=products">edit</a>
             · <a href="/admin/products/new?from=${p.product_id}&back=products" title="Start a new product with this one's settings">copy</a>` : ''}${can('screws') && p.category !== 'panel' ? html` · <a href="/admin/screws?for=i:${p.product_id}">screws</a>` : ''}</div></td>
           <td>${p.category === 'custom_trim' ? `per inch of flat width, per ${num((p.standard_length_in || 120) / 12)}' piece`
     : p.pricing_unit === 'each' && p.standard_length_in ? `per ${num(p.standard_length_in / 12)}' piece`
