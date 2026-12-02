@@ -2812,3 +2812,12 @@ test('Board & Batten screws: panheads every 6" (usual), 12" or 18" per line; mar
   const { rows: [o] } = await query('SELECT refigure_screws, customer_decision, updated_by FROM orders WHERE order_id = $1', [out.order_id]);
   assert.deepStrictEqual(o, { refigure_screws: false, customer_decision: 'approved', updated_by: 'Somebody' });
 });
+
+test('Board & Batten: Flat / Bead rib / Striations and its drawing in the picker (Tyler 2026-12-02)', async () => {
+  const { loadCatalog } = require('../src/routes/orders');
+  const bb = (await loadCatalog()).products.find((p) => p.name === 'Board & Batten 24 GA');
+  assert.ok(bb.has_rib);
+  assert.strictEqual(bb.picture, '/profiles/bb750.png');
+  const pbr = (await loadCatalog()).products.find((p) => p.category === 'panel' && /PBR/.test(p.name));
+  assert.ok(!pbr.has_rib);
+});

@@ -262,7 +262,7 @@
   // Standing seam finish between the seams (Tyler 2026-12-01): flat, bead rib or striations.
   const RIBS = [['flat', 'Flat'], ['bead', 'Bead rib'], ['striation', 'Striations']];
   function ribHtml(row, p) {
-    if (!p || !p.seam_type) return '';
+    if (!p || !p.has_rib) return '';
     return `<label class="pitch-opt">Finish <select data-f="rib" class="${row.rib ? '' : 'missing'}" aria-label="Panel finish">
       <option value="">Pick…</option>${RIBS.map(([v, l]) => `<option value="${v}" ${row.rib === v ? 'selected' : ''}>${l}</option>`).join('')}
       </select></label>`;
@@ -1005,7 +1005,7 @@
     for (const p of products) {
       if (p.category !== 'panel' || !p.profile_id) continue;
       if (!byId.has(p.profile_id)) {
-        byId.set(p.profile_id, { id: p.profile_id, name: p.profile_name, picture: p.picture, blurb: p.blurb, seam: p.seam_type, items: [] });
+        byId.set(p.profile_id, { id: p.profile_id, name: p.profile_name, picture: p.picture, blurb: p.blurb, seam: p.seam_type, rib: p.has_rib, items: [] });
       }
       byId.get(p.profile_id).items.push(p);
     }
@@ -1013,7 +1013,8 @@
     for (const pr of list) pr.items.sort((a, b) => (Number(a.gauge) || 0) - (Number(b.gauge) || 0));
     return [['Standing seam: snap lock', list.filter((x) => x.seam === 'snap_lock')],
       ['Standing seam: mechanical', list.filter((x) => x.seam === 'mechanical')],
-      ['Other panels', list.filter((x) => !x.seam)]].filter(([, l]) => l.length);
+      ['Wall panels', list.filter((x) => !x.seam && x.rib)],
+      ['Other panels', list.filter((x) => !x.seam && !x.rib)]].filter(([, l]) => l.length);
   }
   function openPanelPicker(row, tr) {
     const groups = panelProfiles();

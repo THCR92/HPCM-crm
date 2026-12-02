@@ -527,7 +527,7 @@ router.post('/portal/orders/:id(\\d+)/place', signedIn, async (req, res) => {
   if (o.status !== 'quote' || expiredQuote(o) || !hpcmOk(o) || o.customer_decision !== 'approved') {
     return back('This quote isn\'t ready to order. Check where it is above, or call us.');
   }
-  const noRib = [...new Set(o.sections.flatMap((sec) => sec.items).filter((i) => i.seam_type && !i.rib).map((i) => i.product_name))];
+  const noRib = [...new Set(o.sections.flatMap((sec) => sec.items).filter((i) => i.has_rib && !i.rib).map((i) => i.product_name))];
   if (noRib.length) {
     return back(`Pick Flat, Bead rib or Striations on ${noRib.join(', ')}. ${canEdit(l, o) ? 'Edit the quote to add it (it comes back to us to check), or call' : 'Call'} us at ${SHOP_PHONE}.`);
   }

@@ -80,6 +80,7 @@ async function loadOrder(id) {
            p.flat_extra_in AS product_flat_extra,
            (SELECT pp.coil_extra_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS coil_extra,
            (SELECT pp.seam_type FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS seam_type,
+           (SELECT pp.has_rib FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS has_rib,
            g.gauge,
            -- The color without its coil supplier, on the cut sheet too (Tyler 2026-11-05).
            col.name || CASE WHEN col.finish <> 'smooth' THEN ' (' || col.finish_label || ')' ELSE '' END AS color_name,
@@ -119,7 +120,7 @@ async function loadCatalog() {
            p.flat_extra_in AS flat_extra, p.price_per_flat_in AS rate, cp.unit_price AS price,
            pp.coverage_width_in AS cov, pp.min_coverage_in AS cov_min, pp.max_coverage_in AS cov_max, pp.coil_extra_in AS coil_extra,
            pp.fastening::text AS fastening, p.profile_id, pp.name AS profile_name, g.gauge,
-           pp.seam_type, pp.picture, pp.blurb,
+           pp.seam_type, pp.has_rib, pp.picture, pp.blurb,
            pp.closure_product_id AS closure_id, pp.outer_closure_product_id AS outer_closure_id, pp.vented_closure_product_id AS vented_closure_id
     FROM products p
     LEFT JOIN v_current_prices cp USING (product_id)
@@ -330,7 +331,7 @@ function parseSections(b, productsById) {
         pitch: p.pitches ? parsePitch(it.pitch, p.pitches, `${where(ii + 1)}: ${p.name}`) : null,
         dims: p.needs_dims ? parseDims(it.dims, `${where(ii + 1)}: ${p.name}`) : null,
         // Standing seam rib finish (Tyler 2026-12-01); blank is allowed on a quote.
-        rib: p.seam_type && RIBS[it.rib] ? it.rib : null,
+        rib: p.has_rib && RIBS[it.rib] ? it.rib : null,
         // The form's key for the line, so files picked on it can follow it once it's saved.
         ckey: text(it.ckey, 40),
       };
@@ -415,7 +416,7 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
   const { rows: prodRows } = await query(`
     SELECT p.product_id AS id, p.name, p.category, p.pricing_unit AS unit, p.taxable, p.max_length_in,
            p.needs_pitch AS pitches, p.girth_in AS girth, p.no_color, p.needs_dims, p.price_per_flat_in AS rate, p.profile_id, pp.name AS profile_name, pp.coverage_width_in AS cov,
-           pp.fastening::text AS fastening, pp.seam_type, p.standard_length_in,
+           pp.fastening::text AS fastening, pp.seam_type, pp.has_rib, p.standard_length_in,
            pp.closure_product_id AS closure_id, pp.outer_closure_product_id AS outer_closure_id, pp.vented_closure_product_id AS vented_closure_id, cp.unit_price AS price
     FROM products p LEFT JOIN panel_profiles pp USING (profile_id) LEFT JOIN v_current_prices cp USING (product_id)`);
   // Figured screws and closures carry the customer's type premium, like the other lines.
@@ -789,7 +790,7 @@ router.post('/:id(\\d+)/status', async (req, res) => {
     }
     // Standing seam needs its rib finish (Tyler 2026-12-01).
     const { rows: noRib } = await query(`SELECT DISTINCT p.name FROM order_items oi JOIN products p USING (product_id)
-      JOIN panel_profiles pp USING (profile_id) WHERE oi.order_id = $1 AND pp.seam_type IS NOT NULL AND oi.rib IS NULL ORDER BY p.name`, [req.params.id]);
+      JOIN panel_profiles pp USING (profile_id) WHERE oi.order_id = $1 AND pp.has_rib AND oi.rib IS NULL ORDER BY p.name`, [req.params.id]);
     if (noRib.length) {
       return res.redirect(`${back}?status_error=${encodeURIComponent(`Pick Flat, Bead rib or Striations on ${noRib.map((r) => r.name).join(', ')} (edit the quote) before approving.`)}`);
     }
@@ -1265,7 +1266,7 @@ router.get('/:id(\\d+)', async (req, res) => {
           <th>Width</th><th class="done-col">Done</th></tr></thead>
         <tbody>${s.items.length ? s.items.map((i) => html`
           <tr class="${i.done_at ? 'line-done' : ''}"><td class="num">${num(i.pieces)}</td><td>${i.length_display}</td>
-          <td>${i.product_name}${i.rib ? html` <strong class="pitch">${ribText(i)}</strong>` : i.seam_type ? html` <strong class="pitch missing-pitch">Flat / Bead / Striation: ____</strong>` : ''}${i.pitch ? html` <strong class="pitch">Pitch ${i.pitch}</strong>` : i.needs_pitch ? html` <strong class="pitch missing-pitch">Pitch: ____</strong>` : ''}${i.dims ? html` <strong class="pitch">${i.dims}</strong>` : i.needs_dims ? html` <strong class="pitch missing-pitch">Size: top ____ x ____, sides ____</strong>` : ''}${i.description ? html`<div class="muted small">${i.description}</div>` : ''}
+          <td>${i.product_name}${i.rib ? html` <strong class="pitch">${ribText(i)}</strong>` : i.has_rib ? html` <strong class="pitch missing-pitch">Flat / Bead / Striation: ____</strong>` : ''}${i.pitch ? html` <strong class="pitch">Pitch ${i.pitch}</strong>` : i.needs_pitch ? html` <strong class="pitch missing-pitch">Pitch: ____</strong>` : ''}${i.dims ? html` <strong class="pitch">${i.dims}</strong>` : i.needs_dims ? html` <strong class="pitch missing-pitch">Size: top ____ x ____, sides ____</strong>` : ''}${i.description ? html`<div class="muted small">${i.description}</div>` : ''}
             ${i.attachments.length ? html`<div class="small">📎 Drawing below</div>` : ''}</td>
           <td>${i.gauge || ''}</td><td>${i.color_name}</td><td>${sizeCol(i)}</td>
           <td class="done-col">${doneCell(o, i)}</td></tr>${lineDrawings(o, i)}`)
