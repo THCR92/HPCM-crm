@@ -1014,8 +1014,8 @@ function customerSheet(o, { linePrices = true, totals = true,
       <div class="sheet-head">
         <div class="sheet-brand"><img src="/logo.svg" alt="High Plains Custom Metal">
           805 E Fox Farm Rd Unit B · Cheyenne, WY 82007 · (307) 331-6449</div>
-        <div class="sheet-no"><div class="doc-title">${docName.toUpperCase()}</div>
-          <strong>${o.order_number}</strong><br>${date(quoteDate)}</div>
+        <div class="sheet-no"><div class="doc-title">${docName.toUpperCase()} ${o.order_number}</div>
+          ${date(quoteDate)}</div>
       </div>
       <dl class="sheet-fields">
         <dt>Customer</dt><dd>${o.customer_name}</dd>
@@ -1239,7 +1239,7 @@ router.get('/:id(\\d+)', async (req, res) => {
       <div class="sheet-head">
         <div class="sheet-brand"><img src="/logo.svg" alt="High Plains Custom Metal">
           805 E Fox Farm Rd Unit B · Cheyenne, WY 82007 · (307) 331-6449</div>
-        <div class="sheet-no">${docName} <strong>${o.order_number}</strong><br>${STATUS_LABEL[o.status]}</div>
+        <div class="sheet-no"><div class="doc-title">${docName.toUpperCase()} ${o.order_number}</div>${o.status === 'quote' ? '' : STATUS_LABEL[o.status]}</div>
       </div>
       <!-- Big enough to find the job in a stack of sheets (Tyler 2026-11-12). -->
       <div class="sheet-key">
