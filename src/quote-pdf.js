@@ -151,7 +151,7 @@ function layoutPdf(o, { sizeCol, areaLabel, files = new Map() }, spots) {
       ['Materials', money(o.lines_subtotal)],
       ...(Number(o.delivery_charge) ? [['Delivery', money(o.delivery_charge)]] : []),
       ...(Number(o.setup_charge) ? [['Machine setup', money(o.setup_charge)]] : []),
-      ...(Number(o.discount_amount) ? [['Discount', `-${money(o.discount_amount)}`]] : []),
+      ...(Number(o.discount_amount) ? [[o.discount_pct !== null && o.discount_pct !== undefined ? `Discount (${Number(o.discount_pct)}%)` : 'Discount', `-${money(o.discount_amount)}`]] : []),
       ['Subtotal', money(o.pre_tax_total)],
       [o.tax_exempt_effective ? 'Sales tax (exempt)' : `Sales tax (${num(o.tax_rate, 3)}%)`, money(o.tax_amount)],
       ['Total', money(o.grand_total)],

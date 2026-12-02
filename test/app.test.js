@@ -2821,3 +2821,28 @@ test('Board & Batten: Flat / Bead rib / Striations and its drawing in the picker
   const pbr = (await loadCatalog()).products.find((p) => p.category === 'panel' && /PBR/.test(p.name));
   assert.ok(!pbr.has_rib);
 });
+
+test('discount as a percent of the materials or a dollar amount (Tyler 2026-12-02)', async () => {
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Disc ' || gen_random_uuid()) RETURNING customer_id");
+  const pbr = await productId('PNL-PBR-26');
+  const order = (extra, price = 5) => ({ customer_id: c.customer_id, accessories_checked: true, closures: 'none', auto_screws: false,
+    fulfillment: 'pickup', delivery_charge: 30,
+    sections: [{ area: 'roof', items: [{ product_id: pbr, pieces: 2, length_in: 120, unit_price: price }] }], ...extra });
+  const disc = async (id) => (await query(`SELECT o.discount_pct, o.discount_amount, t.pre_tax_total
+    FROM orders o JOIN v_order_totals t USING (order_id) WHERE order_id = $1`, [id])).rows[0];
+  // 10% of $100 of panels (not the delivery).
+  let out = await (await post('/orders', order({ discount_pct: 10, discount_amount: 999 }))).json();
+  assert.ok(out.ok, out.error);
+  let d = await disc(out.order_id);
+  assert.deepStrictEqual([Number(d.discount_pct), Number(d.discount_amount), Number(d.pre_tax_total)], [10, 10, 120]);
+  assert.match(await (await fetch(`${base}/orders/${out.order_id}/customer`)).text(), /Discount \(10%\)/);
+  // The lines change: the discount follows.
+  out = await (await post(`/orders/${out.order_id}`, order({ discount_pct: 10 }, 6))).json();
+  assert.strictEqual(Number((await disc(out.order_id)).discount_amount), 12);
+  // Back to dollars.
+  out = await (await post(`/orders/${out.order_id}`, order({ discount_pct: '', discount_amount: 7 }, 6))).json();
+  d = await disc(out.order_id);
+  assert.deepStrictEqual([d.discount_pct, Number(d.discount_amount)], [null, 7]);
+  out = await (await post('/orders', order({ discount_pct: 150 }))).json();
+  assert.match(out.error, /percent must be from 0 to 100/);
+});

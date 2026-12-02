@@ -171,6 +171,20 @@
     return { qty, amount: row.unit_price === '' ? 0 : round2(qty * price), unit: p.unit, per, perWidth: perW, tooLong };
   }
 
+  // ----------------------------------------------------------------- discount
+  function discountKind() {
+    const h = state.header;
+    return h.discount_kind || (h.discount_pct !== null && h.discount_pct !== undefined && h.discount_pct !== '' ? 'pct' : 'amount');
+  }
+  function syncDiscount(t) {
+    const h = state.header;
+    const box = root.querySelector('[data-h="discount_input"]');
+    h.discount_input = box ? box.value : '';
+    if (box) { if (discountKind() === 'pct') box.max = '100'; else box.removeAttribute('max'); }
+    if (discountKind() === 'pct') { h.discount_pct = h.discount_input; }
+    else { h.discount_pct = ''; h.discount_amount = h.discount_input; }
+  }
+
   // ----------------------------------------------------------------- render
   // Standing seam by profile (Tyler 2026-12-01): snap lock and mechanical seam get their own groups.
   const SEAM_GROUP = { snap_lock: 'Standing seam: snap lock', mechanical: 'Standing seam: mechanical' };
@@ -479,6 +493,14 @@
   function footerHtml() {
     const h = state.header;
     if (portal) return portalFooterHtml();
+    // Discount as dollars or a percent of the materials (Tyler 2026-12-02).
+    const discountField = () => {
+      const kind = discountKind();
+      const val = h.discount_input ?? (kind === 'pct' ? h.discount_pct : h.discount_amount);
+      return `<label>Discount<span class="row"><select data-h="discount_kind" aria-label="Dollars or percent" class="unit-pick">
+        <option value="amount" ${kind === 'amount' ? 'selected' : ''}>$</option><option value="pct" ${kind === 'pct' ? 'selected' : ''}>%</option></select>
+        <input data-h="discount_input" type="number" step="0.01" min="0" ${kind === 'pct' ? 'max="100"' : ''} value="${esc(Number(val) ? Number(val) : '')}"></span></label>`;
+    };
     const moneyField = (name, label) =>
       `<label>${label}<span class="row"><span class="unit">$</span><input data-h="${name}" type="number" step="0.01" min="0" value="${esc(h[name] || '')}"></span></label>`;
     return `<div class="form-foot">
@@ -487,7 +509,7 @@
         <label>Machine setup<span class="row"><span class="unit">$</span><input data-h="setup_charge" type="number" step="0.01" min="0"
           value="${esc(h.setup_charge ?? '')}" placeholder="${setupFee.toFixed(2)}"
           title="With standing seam or Board &amp; Batten. Blank = the standard $${setupFee.toFixed(2)}; 0 = no setup fee."></span></label>
-        ${moneyField('discount_amount', 'Discount')}
+        ${discountField()}
         ${moneyField('deposit_amount', 'Deposit received')}
         <label>Sales tax<span class="row"><input data-h="tax_rate" type="number" step="0.001" min="0" max="99"
           value="${esc(h.tax_rate ?? '')}"><span class="unit">%</span></span></label>
@@ -766,6 +788,8 @@
     root.querySelector('#screws-lines').innerHTML = screwLinesHtml();
     root.querySelector('#screws-auto .section-total').textContent = screwTotal && (!portal || portal.prices) ? money(round2(screwTotal)) : '';
     const delivery = Number(state.header.delivery_charge) || 0;
+    // A percent discount comes off the materials (all the lines), like the server figures it.
+    if (discountKind() === 'pct') state.header.discount_amount = round2((lines * (Number(state.header.discount_pct) || 0)) / 100);
     const discount = Number(state.header.discount_amount) || 0;
     root.querySelector('#t-sqft').textContent = fmt(round2(sqft));
     root.querySelector('#t-lf').textContent = fmt(round2(lf));
@@ -860,6 +884,7 @@
     const t = e.target;
     dirty = true;
     if (t.dataset.h) state.header[t.dataset.h] = t.type === 'checkbox' ? t.checked : t.value;
+    if (t.dataset.h === 'discount_kind' || t.dataset.h === 'discount_input') syncDiscount(t);
     if (t.dataset.h === 'need_by') {
       const note = root.querySelector('#need-by-note');
       if (note) { note.textContent = needByNote(t.value); note.classList.toggle('rush', rushDays(t.value) < RUSH_DAYS); }

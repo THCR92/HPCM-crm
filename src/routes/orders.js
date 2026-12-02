@@ -195,6 +195,12 @@ async function defaultTaxRate() {
   return r ? Number(r.value) : 0;
 }
 
+const discountPct = (v) => {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0 || n > 100) throw new UserError('Discount percent must be from 0 to 100.');
+  return Math.round(n * 1000) / 1000;
+};
+const discountLabel = (o) => (o.discount_pct !== null && o.discount_pct !== undefined ? `Discount (${Number(o.discount_pct)}%)` : 'Discount');
 const taxRate = (v) => {
   const n = blank(v) ? 0 : Number(v);
   if (!Number.isFinite(n) || n < 0 || n >= 100) throw new UserError('Sales tax must be a percent from 0 to 99.');
@@ -239,6 +245,8 @@ function parseHeader(b) {
     // Blank = the standard fee (when the quote has standing seam or Board & Batten).
     setup_charge: blank(b.setup_charge) ? null : amount(b.setup_charge, 'Machine setup'),
     discount_amount: amount(b.discount_amount, 'Discount'),
+    // Percent off the materials (Tyler 2026-12-02); the database keeps discount_amount equal to it.
+    discount_pct: blank(b.discount_pct) ? null : discountPct(b.discount_pct),
     deposit_amount: amount(b.deposit_amount, 'Deposit'),
     tax_rate: taxRate(b.tax_rate),
     tax_exempt: blank(b.tax_exempt) ? null : b.tax_exempt === true || b.tax_exempt === 'true',
@@ -1050,7 +1058,7 @@ function customerSheet(o, { linePrices = true, totals = true,
           <tr><th>Materials</th><td>${money(o.lines_subtotal)}</td></tr>
           ${o.delivery_charge ? html`<tr><th>Delivery</th><td>${money(o.delivery_charge)}</td></tr>` : ''}
           ${Number(o.setup_charge) ? html`<tr><th>Machine setup</th><td>${money(o.setup_charge)}</td></tr>` : ''}
-          ${o.discount_amount ? html`<tr><th>Discount</th><td>−${money(o.discount_amount)}</td></tr>` : ''}
+          ${o.discount_amount ? html`<tr><th>${discountLabel(o)}</th><td>−${money(o.discount_amount)}</td></tr>` : ''}
           ${totalsRows(o)}
         </table>` : ''}
       </div>
@@ -1307,7 +1315,7 @@ router.get('/:id(\\d+)', async (req, res) => {
         <tr><th>Materials</th><td>${money(o.lines_subtotal)}</td></tr>
         ${o.delivery_charge ? html`<tr><th>Delivery</th><td>${money(o.delivery_charge)}</td></tr>` : ''}
         ${Number(o.setup_charge) ? html`<tr><th>Machine setup</th><td>${money(o.setup_charge)}</td></tr>` : ''}
-        ${o.discount_amount ? html`<tr><th>Discount</th><td>−${money(o.discount_amount)}</td></tr>` : ''}
+        ${o.discount_amount ? html`<tr><th>${discountLabel(o)}</th><td>−${money(o.discount_amount)}</td></tr>` : ''}
         ${totalsRows(o)}
       </table>
     </section>` : ''}

@@ -889,6 +889,7 @@ async function savePortalQuote(l, existing, body, keys = null) {
     delivery_charge: existing ? existing.delivery_charge : 0,
     setup_charge: existing ? existing.setup_charge : null,
     discount_amount: existing ? existing.discount_amount : 0,
+    discount_pct: existing ? existing.discount_pct : null,
     deposit_amount: existing ? existing.deposit_amount : 0,
     tax_rate: existing ? existing.tax_rate : (await query("SELECT value FROM app_settings WHERE key = 'sales_tax_rate'")).rows[0]?.value || 0,
     tax_exempt: existing ? existing.tax_exempt : null,
