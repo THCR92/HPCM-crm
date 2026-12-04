@@ -233,8 +233,13 @@ router.post('/orders/:id(\\d+)/qbo', need('approve', 'status'), async (req, res)
 
 // A deposit invoice for part of the order, before the full invoice (Tyler 2026-11-24).
 router.post('/orders/:id(\\d+)/qbo-deposit', need('approve', 'status'), async (req, res) => {
-  const pct = Number(req.body.deposit_pct);
-  await qbo.sendDeposit(Number(req.params.id), pct > 0 && pct <= 100 ? pct : 50);
+  // A percent of the total, or a set dollar amount (Tyler 2026-12-04).
+  if (req.body.deposit_kind === 'amount') {
+    await qbo.sendDeposit(Number(req.params.id), null, Number(req.body.deposit_value) || 0);
+  } else {
+    const pct = Number(req.body.deposit_value ?? req.body.deposit_pct);
+    await qbo.sendDeposit(Number(req.params.id), pct > 0 && pct <= 100 ? pct : 50);
+  }
   res.redirect(`/orders/${req.params.id}#deposit`);
 });
 

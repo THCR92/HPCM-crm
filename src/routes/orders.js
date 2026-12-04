@@ -1522,9 +1522,14 @@ async function depositLine(o) {
     await qbo.checkDeposits(o.order_id).catch(() => {});
     Object.assign(o, (await query('SELECT deposit_balance, deposit_paid_at FROM orders WHERE order_id = $1', [o.order_id])).rows[0]);
   }
+  // A percent of the total, or a set dollar amount (Tyler 2026-12-04).
+  const dollars = o.qbo_deposit_invoice_id && o.deposit_pct === null;
   const form = (label, pct) => html`<form method="post" action="/orders/${o.order_id}/qbo-deposit" class="inline"
       onsubmit="return confirm('${o.qbo_deposit_invoice_id ? 'Change' : 'Send'} the deposit invoice in QuickBooks?')">
-      <input name="deposit_pct" type="number" min="1" max="100" step="1" value="${num(pct)}" style="width:4.5rem" aria-label="Deposit percent">%
+      <input name="deposit_value" type="number" min="0.01" step="0.01" value="${dollars ? Number(o.deposit_invoice_amount).toFixed(2) : num(pct)}"
+        style="width:6.5rem" aria-label="Deposit" required>
+      <select name="deposit_kind" aria-label="Percent or dollars"><option value="pct" ${dollars ? '' : 'selected'}>% of total</option>
+        <option value="amount" ${dollars ? 'selected' : ''}>$ amount</option></select>
       <button class="btn small">${label}</button></form>`;
   const err = o.deposit_error ? html`<span class="warn-text"> ${o.deposit_error}</span>` : '';
   if (o.qbo_deposit_invoice_id) {
@@ -1533,14 +1538,14 @@ async function depositLine(o) {
         : html`<span class="warn-text">Not paid yet</span>`;
     const canChange = act && !o.deposit_paid_at && Number(o.deposit_balance ?? o.deposit_invoice_amount) >= Number(o.deposit_invoice_amount)
       && !o.qbo_invoice_id && o.status !== 'cancelled';
-    return html`<p class="no-print small" id="deposit">Deposit invoice ${o.deposit_doc_number}: ${num(o.deposit_pct)}%, ${money(o.deposit_invoice_amount)}, sent ${date(o.deposit_invoiced_at)}. ${paid}.
+    return html`<p class="no-print small" id="deposit">Deposit invoice ${o.deposit_doc_number}: ${o.deposit_pct === null ? '' : `${num(o.deposit_pct)}%, `}${money(o.deposit_invoice_amount)}, sent ${date(o.deposit_invoiced_at)}. ${paid}.
       ${o.status === 'cancelled' ? html`<span class="warn-text">Cancelled: void or refund the deposit invoice in QuickBooks.</span>`
     : html`<span class="muted">It comes off the full invoice when the order is Ready.</span>`}
       ${canChange ? form('Change deposit', o.deposit_pct) : ''}${err}</p>`;
   }
   if (!act || o.qbo_invoice_id || o.status === 'cancelled') return err ? html`<p class="no-print small" id="deposit">${err}</p>` : '';
   return html`<p class="no-print small" id="deposit">Need a deposit before buying materials? ${form('Send deposit invoice', o.deposit_pct || 50)}
-    <span class="muted">Makes invoice ${o.order_number}-D in QuickBooks for that percent of the total with tax.</span>${err}</p>`;
+    <span class="muted">Makes invoice ${o.order_number}-D in QuickBooks for that percent of the total with tax, or that dollar amount.</span>${err}</p>`;
 }
 
 // Where a confirmed order stands with QuickBooks, with a button to send it again.

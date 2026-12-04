@@ -808,7 +808,8 @@ async function pushInvoice(orderId) {
 
 // The deposit invoice (Tyler 2026-11-24): its own invoice, HP-n-D, for pct% of the order's
 // total with tax, due on receipt. It can be changed until any of it is paid.
-async function pushDeposit(orderId, pct) {
+// Or a set dollar amount instead of a percent (Tyler 2026-12-04): pct is then null.
+async function pushDeposit(orderId, pct, dollars = null) {
   const { rows: [o] } = await query(`
     SELECT o.*, c.qbo_customer_id, c.email AS customer_email, c.invoice_email, t.grand_total
     FROM orders o JOIN customers c USING (customer_id) JOIN v_order_totals t USING (order_id)
@@ -820,10 +821,18 @@ async function pushDeposit(orderId, pct) {
   };
   if (o.status === 'cancelled') return fail('This order is cancelled.');
   if (o.qbo_invoice_id) return fail(`The full invoice ${o.qbo_doc_number} is already in QuickBooks, so a deposit invoice isn't needed.`);
-  pct = Number(pct || o.deposit_pct || 50);
-  if (!(pct > 0 && pct <= 100)) return fail('The deposit percent must be between 1 and 100.');
-  const amount = round2(Number(o.grand_total) * pct / 100);
-  if (!(amount > 0)) return fail('The order has no total yet.');
+  let amount;
+  if (dollars !== null && dollars !== undefined) {
+    pct = null;
+    amount = round2(Number(dollars));
+    if (!(amount > 0)) return fail('Enter the deposit amount.');
+    if (amount > round2(Number(o.grand_total))) return fail(`The deposit can't be more than the order total (${money(o.grand_total)}).`);
+  } else {
+    pct = Number(pct || o.deposit_pct || 50);
+    if (!(pct > 0 && pct <= 100)) return fail('The deposit percent must be between 1 and 100.');
+    amount = round2(Number(o.grand_total) * pct / 100);
+    if (!(amount > 0)) return fail('The order has no total yet.');
+  }
   const log = { entity: 'Invoice', table: 'orders', id: o.order_id };
   try {
     let existing = null;
@@ -843,7 +852,7 @@ async function pushDeposit(orderId, pct) {
     const email = o.invoice_email || o.contact_email || o.customer_email;
     const ship = await shipTo(o);
     const po = o.po_number ? await poField() : null;
-    const what = `${num2(pct)}% deposit on order ${o.order_number}${o.job_name ? `, ${o.job_name}` : ''}`;
+    const what = `${pct === null ? `${money(amount)}` : `${num2(pct)}%`} deposit on order ${o.order_number}${o.job_name ? `, ${o.job_name}` : ''}`;
     const body = {
       ...(po ? { CustomField: [{ DefinitionId: po.DefinitionId, Name: po.Name, Type: 'StringType', StringValue: cut(o.po_number, 31) }] } : {}),
       ...(ship ? { ShipAddr: ship } : {}),
@@ -875,6 +884,7 @@ async function pushDeposit(orderId, pct) {
   }
 }
 const num2 = (n) => String(Math.round(Number(n) * 100) / 100);
+const money = (n) => `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 // Whether deposit invoices are paid yet (on the regular check, and from the order page).
 async function checkDeposits(orderId = null) {
@@ -913,7 +923,7 @@ async function renumberOrder(orderId) {
 const whenConnected = (job) => later(async () => { if (await connected()) return job(); return null; });
 const customerChanged = (customerId) => whenConnected(() => pushCustomer(customerId));
 const orderCompleted = (orderId) => whenConnected(() => pushInvoice(orderId));
-const sendDeposit = (orderId, pct) => whenConnected(() => pushDeposit(orderId, pct));
+const sendDeposit = (orderId, pct, dollars = null) => whenConnected(() => pushDeposit(orderId, pct, dollars));
 const newNumber = (orderId) => whenConnected(async () => {
   const n = await renumberOrder(orderId);
   if (n) await pushInvoice(orderId);

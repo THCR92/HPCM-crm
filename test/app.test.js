@@ -1571,8 +1571,22 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     assert.strictEqual(qb.accounts.get(depItem.IncomeAccountRef.value).AccountType, 'Other Current Liability');
     assert.deepStrictEqual([dInv.Line.length, dInv.Line[0].Amount, dInv.Line[0].SalesItemLineDetail.TaxCodeRef.value], [1, half, 'NON']);
     assert.strictEqual(d1.qbo_invoice_id, null, 'the full invoice waits for Ready');
+    // A set dollar amount instead of a percent (Tyler 2026-12-04); not more than the total.
+    await form(`/orders/${dep}/qbo-deposit`, { deposit_kind: 'amount', deposit_value: '100' });
+    await qbo.idle();
+    let dd = (await query('SELECT deposit_pct, deposit_invoice_amount, deposit_error FROM orders WHERE order_id = $1', [dep])).rows[0];
+    assert.deepStrictEqual([dd.deposit_pct, Number(dd.deposit_invoice_amount), dd.deposit_error], [null, 100, null]);
+    assert.strictEqual(qb.invoices.get(d1.qbo_deposit_invoice_id).Line[0].Amount, 100);
+    assert.match(qb.invoices.get(d1.qbo_deposit_invoice_id).Line[0].Description, /^\$100\.00 deposit on order/);
+    assert.match(await (await fetch(`${base}/orders/${dep}`)).text(), /<option value="amount" selected>/);
+    await form(`/orders/${dep}/qbo-deposit`, { deposit_kind: 'amount', deposit_value: String(Number(dt.grand_total) + 1) });
+    await qbo.idle().catch(() => {});
+    dd = (await query('SELECT deposit_invoice_amount, deposit_error FROM orders WHERE order_id = $1', [dep])).rows[0];
+    assert.match(dd.deposit_error, /can't be more than the order total/);
+    await form(`/orders/${dep}/qbo-deposit`, { deposit_kind: 'pct', deposit_value: '50' });
+    await qbo.idle();
     // Paid in QuickBooks: the order page says so.
-    Object.assign(dInv, { TotalAmt: half, Balance: 0 });
+    Object.assign(qb.invoices.get(d1.qbo_deposit_invoice_id), { TotalAmt: half, Balance: 0 });
     assert.match(await (await fetch(`${base}/orders/${dep}`)).text(), /Deposit invoice .*-D.*<strong>Paid<\/strong>/s);
     // At Ready the full invoice takes the deposit off.
     await form(`/orders/${dep}/status`, { status: 'confirmed' });
