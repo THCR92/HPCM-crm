@@ -830,9 +830,11 @@ async function pushInvoice(orderId) {
     const conn = await connection();
     await query(`UPDATE orders SET qbo_invoice_id = $1, qbo_doc_number = $2, qbo_sync_token = $3,
         qbo_sync_status = 'synced', qbo_synced_at = now(), qbo_last_error = NULL,
+        invoice_balance = $6::numeric, invoice_paid_at = CASE WHEN $6::numeric <= 0 THEN COALESCE(invoice_paid_at, now()) END,
         status = CASE WHEN $4 AND status = 'completed' THEN 'invoiced'::order_status ELSE status END
       WHERE order_id = $5`,
-    [out.Invoice.Id, out.Invoice.DocNumber || o.order_number, out.Invoice.SyncToken, conn.environment === 'production', o.order_id]);
+    [out.Invoice.Id, out.Invoice.DocNumber || o.order_number, out.Invoice.SyncToken, conn.environment === 'production', o.order_id,
+      Number.isFinite(Number(out.Invoice.Balance)) ? Number(out.Invoice.Balance) : null]);
     return out.Invoice.Id;
   } catch (err) {
     await query("UPDATE orders SET qbo_sync_status = 'error', qbo_last_error = $1 WHERE order_id = $2", [err.message, o.order_id]);
@@ -939,6 +941,27 @@ async function checkDeposits(orderId = null) {
   }
 }
 
+// Whether full invoices are paid (Tyler 2026-12-07): the balance of every invoice not yet
+// paid, read 30 at a time, on the regular check and when the order page opens. Paid means
+// nothing owed; a later edit that raises the total makes it owed again (pushInvoice).
+async function checkInvoicesPaid(orderId = null) {
+  const { rows } = await query(`SELECT order_id, qbo_invoice_id FROM orders
+    WHERE qbo_invoice_id IS NOT NULL AND invoice_paid_at IS NULL AND status <> 'cancelled'
+      AND ($1::int IS NULL OR order_id = $1) ORDER BY order_id DESC LIMIT 600`, [orderId]);
+  for (let i = 0; i < rows.length; i += 30) {
+    const batch = rows.slice(i, i + 30);
+    const ids = batch.map((r) => quote(r.qbo_invoice_id)).join(', ');
+    const found = (await select(`select Id, Balance from Invoice where Id in (${ids}) maxresults 30`)).Invoice || [];
+    for (const inv of found) {
+      const r = batch.find((x) => String(x.qbo_invoice_id) === String(inv.Id));
+      const bal = Number(inv.Balance);
+      if (!r || !Number.isFinite(bal)) continue;
+      await query(`UPDATE orders SET invoice_balance = $1::numeric,
+          invoice_paid_at = CASE WHEN $1::numeric <= 0 THEN now() END WHERE order_id = $2`, [bal, r.order_id]);
+    }
+  }
+}
+
 // When the order's number is already on another customer's invoice in QuickBooks
 // (QuickBooks counts up from the last HP number for invoices typed in there), the order
 // takes the next HP number that neither the CRM nor QuickBooks has used (Tyler 2026-11-16).
@@ -1016,7 +1039,7 @@ async function forgetCompany() {
   await query('UPDATE customers SET qbo_customer_id = NULL, qbo_sync_token = NULL, qbo_synced_at = NULL, qbo_last_error = NULL');
   await query('UPDATE products SET qbo_item_id = NULL');
   await query(`UPDATE orders SET qbo_invoice_id = NULL, qbo_doc_number = NULL, qbo_sync_token = NULL,
-      qbo_sync_status = 'not_synced', qbo_synced_at = NULL, qbo_last_error = NULL
+      qbo_sync_status = 'not_synced', qbo_synced_at = NULL, qbo_last_error = NULL, invoice_balance = NULL, invoice_paid_at = NULL
     WHERE status <> 'invoiced'`);
   await query(`UPDATE orders SET qbo_deposit_invoice_id = NULL, deposit_doc_number = NULL, deposit_invoice_amount = NULL,
       deposit_invoiced_at = NULL, deposit_balance = NULL, deposit_paid_at = NULL WHERE status <> 'invoiced'`);
@@ -1082,14 +1105,14 @@ async function handleWebhook(rawBody, signature) {
 // The catch-up check, every few minutes while the app runs. It also keeps the
 // QuickBooks sign-in fresh (it lapses after 100 days without use).
 function startChecks() {
-  const tick = () => whenConnected(async () => { await checkCustomers(); await checkEstimates(); await checkDeposits(); }).catch(() => {});
+  const tick = () => whenConnected(async () => { await checkCustomers(); await checkEstimates(); await checkDeposits(); await checkInvoicesPaid(); }).catch(() => {});
   setTimeout(tick, 30 * 1000).unref();
   setInterval(tick, CHECK_EVERY_MS).unref();
 }
 
 module.exports = {
   io, config, configured, redirectUri, connection, connected, later, idle,
-  customerChanged, orderCompleted, newNumber, sendDeposit, pushDeposit, checkDeposits, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
+  customerChanged, orderCompleted, newNumber, sendDeposit, pushDeposit, checkDeposits, checkInvoicesPaid, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
   checkCustomers, checkEstimates, pullEstimate, pullEstimateById, pullEstimateByNumber, syncAllCustomers, connectUrl, finishConnect, disconnect, handleWebhook, startChecks,
   QboError, API_BASE, poField, poStatus: () => poInfo, resetPoField: () => { poCache = null; },
 };

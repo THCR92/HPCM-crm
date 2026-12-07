@@ -1334,6 +1334,11 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
         assert.strictEqual(u.searchParams.get('include'), 'enhancedAllCustomFields');
         return reply(200, { QueryResponse: { Invoice: qb.poInvoices || [...qb.invoices.values()] } });
       }
+      m = q.match(/select Id, Balance from Invoice where Id in \(([^)]*)\)/);
+      if (m) {
+        const ids = m[1].split(',').map((x) => x.trim().replace(/'/g, ''));
+        return reply(200, { QueryResponse: { Invoice: ids.map((x) => qb.invoices.get(x)).filter(Boolean).map((i) => ({ Id: i.Id, Balance: i.Balance })) } });
+      }
       m = q.match(/from Invoice where DocNumber = '([^']*)'/);
       if (m) return reply(200, { QueryResponse: { Invoice: [...qb.invoices.values()].filter((i) => i.DocNumber === m[1]) } });
       m = q.match(/from Estimate where DocNumber = '([^']*)'/);
@@ -1526,6 +1531,19 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     qb.noPrefs = prefsWere;
     qb.poInvoices = [];
     qbo.resetPoField();
+    // Paid in QuickBooks shows in the CRM (Tyler 2026-12-07): owed first, then Paid.
+    qb.invoices.get(o.qbo_invoice_id).Balance = 120;
+    await qbo.checkInvoicesPaid();
+    assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /\$120\.00 still owed/);
+    qb.invoices.get(o.qbo_invoice_id).Balance = 0;
+    const paidPage = await (await fetch(`${base}/orders/${id}`)).text();
+    assert.match(paidPage, /badge-paid">Paid/);
+    assert.match(paidPage, /<strong>Paid<\/strong>/);
+    assert.match(await (await fetch(`${base}/orders?tab=completed`)).text(), /badge-paid">Paid/);
+    // An edit after payment that leaves money owed makes it unpaid again.
+    qb.invoices.get(o.qbo_invoice_id).Balance = 15;
+    await qbo.pushInvoice(id);
+    assert.strictEqual((await query('SELECT invoice_paid_at FROM orders WHERE order_id = $1', [id])).rows[0].invoice_paid_at, null);
     assert.ok([...qb.items.values()].some((i) => i.IncomeAccountRef.value === '79'));
     assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /In QuickBooks as invoice/);
     // A customer's invoice email wins over the order's (Capitol Roofing, Tyler 2026-11-20).

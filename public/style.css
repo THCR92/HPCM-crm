@@ -108,6 +108,7 @@ table.list th { background: #eef0f3; font-size: .8rem; text-transform: uppercase
 .badge-ready { background: #e2f4e5; color: #1f6d33; }
 .badge-completed { background: #d3eed9; color: #145826; }
 .badge-invoiced { background: #e9e3f7; color: #4f3a8c; }
+.badge-paid { background: #145826; color: #fff; }
 .badge-cancelled { background: #f6e1df; color: #8f2a20; }
 
 dl.details { display: grid; grid-template-columns: max-content 1fr; gap: .4rem 1.2rem; margin: 0; }

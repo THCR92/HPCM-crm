@@ -612,7 +612,7 @@ router.get('/', async (req, res) => {
   // A search looks through every quote and order, whatever tab was open (Tyler 2026-11-17).
   const tab = q ? 'all' : (TABS[req.query.tab] ? req.query.tab : 'open');
   const { rows } = await query(`
-    SELECT o.order_id, o.order_number, o.job_name, o.po_number, o.status, o.ordered_on, o.need_by,
+    SELECT o.order_id, o.order_number, o.job_name, o.po_number, o.status, o.ordered_on, o.need_by, o.invoice_paid_at,
            o.fulfillment, o.customer_decision, o.from_portal, o.staff_seen_at, c.display_name AS customer_name, t.grand_total
     FROM orders o JOIN customers c USING (customer_id) JOIN v_order_totals t USING (order_id)
     WHERE ${TABS[tab].where}
@@ -643,7 +643,7 @@ router.get('/', async (req, res) => {
         <th>Need by</th><th></th>${prices ? html`<th class="num">Total</th>` : ''}</tr></thead>
       <tbody>${rows.length ? rows.map((o) => html`
         <tr><td><a href="/orders/${o.order_id}">${o.order_number}</a>${o.from_portal && !o.staff_seen_at && o.status === 'quote' ? html` <span class="nav-badge">new</span>` : ''}</td><td>${o.customer_name}</td>
-        <td>${o.job_name}</td><td>${o.po_number}</td><td>${statusBadge(o.status)}${o.status === 'quote' && o.customer_decision
+        <td>${o.job_name}</td><td>${o.po_number}</td><td>${statusBadge(o.status, o.invoice_paid_at)}${o.status === 'quote' && o.customer_decision
           ? html` <span class="muted small">${o.customer_decision === 'approved' ? 'customer approved' : 'customer declined'}</span>` : ''}</td>
         <td>${date(o.need_by)}</td><td>${fulfillLabel(o.fulfillment)}</td>
         ${prices ? html`<td class="num">${money(o.grand_total)}</td>` : ''}</tr>`)
@@ -1173,6 +1173,11 @@ router.post('/:id(\\d+)/email', need('prices'), async (req, res) => {
 router.get('/:id(\\d+)', async (req, res) => {
   const o = await loadOrder(req.params.id);
   if (!o) return res.status(404).send('Order not found');
+  // Paid yet in QuickBooks? (Tyler 2026-12-07)
+  if (o.qbo_invoice_id && !o.invoice_paid_at && o.status !== 'cancelled' && (await qbo.connected())) {
+    await qbo.checkInvoicesPaid(o.order_id).catch(() => {});
+    Object.assign(o, (await query('SELECT invoice_balance, invoice_paid_at FROM orders WHERE order_id = $1', [o.order_id])).rows[0]);
+  }
   const correcting = o.correcting && CORRECTABLE.includes(o.status);
   const editable = EDITABLE.includes(o.status) || correcting;
   const { rows: corrections } = await query(`SELECT * FROM order_corrections WHERE order_id = $1 AND saved_at IS NOT NULL
@@ -1206,7 +1211,7 @@ router.get('/:id(\\d+)', async (req, res) => {
     title: `Order ${o.order_number}`, active: '/orders',
     body: html`
     <div class="page-head no-print">
-      <h1>${docName} ${o.order_number} ${statusBadge(o.status)}${o.lost_reason ? html` <span class="muted small">Lost: ${LOST_REASONS[o.lost_reason]}</span>` : ''}</h1>
+      <h1>${docName} ${o.order_number} ${statusBadge(o.status, o.invoice_paid_at)}${o.lost_reason ? html` <span class="muted small">Lost: ${LOST_REASONS[o.lost_reason]}</span>` : ''}</h1>
       <div class="actions">
         ${editable && can('quotes') ? html`<a class="btn primary" href="/orders/${o.order_id}/edit">Edit ${docName.toLowerCase()}</a>` : ''}
         ${prices ? html`<a class="btn" href="/orders/${o.order_id}/customer">Customer ${o.status === 'quote' ? 'quote' : 'copy'}</a>` : ''}
@@ -1565,7 +1570,11 @@ async function qboLine(o) {
         onsubmit="return confirm('Give this order the next free HP number and send it to QuickBooks? The other invoice is left alone.')">
       <button class="btn small primary">Use a new number</button></form>` : '';
   if (o.qbo_sync_status === 'error') return html`<p class="no-print"><span class="warn-text">Not in QuickBooks: ${o.qbo_last_error}</span>${retry}${taken}</p>`;
-  if (o.qbo_invoice_id) return html`<p class="no-print muted small">In QuickBooks as invoice ${o.qbo_doc_number}${retry}</p>`;
+  if (o.qbo_invoice_id) {
+    const paid = o.invoice_paid_at ? html` <strong>Paid</strong> ${date(o.invoice_paid_at)}.`
+      : o.invoice_balance !== null && o.invoice_balance !== undefined ? html` ${money(o.invoice_balance)} still owed.` : '';
+    return html`<p class="no-print muted small">In QuickBooks as invoice ${o.qbo_doc_number}.${paid}${retry}</p>`;
+  }
   if (['confirmed', 'in_production'].includes(o.status)) return html`<p class="no-print muted small">The invoice goes to QuickBooks when this order is Ready.</p>`;
   if (o.qbo_sync_status === 'pending') return html`<p class="no-print muted small">Sending to QuickBooks…</p>`;
   return html`<p class="no-print muted small">Not in QuickBooks yet${retry}</p>`;

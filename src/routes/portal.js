@@ -300,7 +300,7 @@ const customerStatus = (o) => {
     if (o.customer_decision === 'approved') return 'Checked, ready when you are';
     return 'Waiting on your answer';
   }
-  if (o.status === 'invoiced') return 'Completed';
+  if (o.status === 'invoiced') return o.invoice_paid_at ? 'Completed, paid' : 'Completed';
   if (o.status === 'confirmed') return 'Ordered';
   if (o.status === 'ready') return atJob(o.fulfillment) ? 'Ready to deliver' : 'Ready for pickup';
   return STATUS_LABEL[o.status];
@@ -309,7 +309,7 @@ const customerStatus = (o) => {
 router.get('/portal', signedIn, async (req, res) => {
   const l = req.login;
   const { rows } = await query(`
-    SELECT o.order_id, o.order_number, o.job_name, o.po_number, o.status, o.need_by, o.ordered_on, o.fulfillment,
+    SELECT o.order_id, o.order_number, o.job_name, o.po_number, o.status, o.need_by, o.ordered_on, o.fulfillment, o.invoice_paid_at,
            o.customer_decision, o.from_portal, o.hpcm_confirmed_at, t.grand_total,
            COALESCE(o.quote_expires_on, (o.created_at AT TIME ZONE 'America/Denver')::date + 30) AS valid_until,
            (o.created_at AT TIME ZONE 'America/Denver')::date AS quoted_on

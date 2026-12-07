@@ -62,7 +62,12 @@ const deleteButton = (action, what) => html`<form method="post" action="${action
   <input type="hidden" name="confirm"><button class="btn danger">Delete</button></form>`;
 const typedDelete = (body) => String((body && body.confirm) || '').trim() === 'DELETE';
 
-const statusBadge = (s) => html`<span class="badge badge-${s}">${STATUS_LABEL[s] || s}</span>`;
+// An invoiced order whose QuickBooks invoice is paid reads "Paid" (Tyler 2026-12-07); other
+// statuses get a Paid tag beside them (paid at pickup while still Ready, say).
+const statusBadge = (s, paidAt = null) => {
+  if (paidAt && s === 'invoiced') return html`<span class="badge badge-paid">Paid</span>`;
+  return html`<span class="badge badge-${s}">${STATUS_LABEL[s] || s}</span>${paidAt && s !== 'cancelled' ? html` <span class="badge badge-paid">Paid</span>` : ''}`;
+};
 
 // ---- page shell ------------------------------------------------------------
 // [href, label, who sees it]

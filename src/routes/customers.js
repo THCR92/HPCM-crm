@@ -331,7 +331,7 @@ router.get('/:id(\\d+)', async (req, res) => {
   const { rows: [c] } = await query('SELECT * FROM customers WHERE customer_id = $1', [req.params.id]);
   if (!c) return res.status(404).send('Customer not found');
   const { rows: orders } = await query(`
-    SELECT o.order_id, o.order_number, o.job_name, o.po_number, o.status, o.ordered_on, o.need_by,
+    SELECT o.order_id, o.order_number, o.job_name, o.po_number, o.status, o.ordered_on, o.need_by, o.invoice_paid_at,
            t.grand_total
     FROM orders o JOIN v_order_totals t USING (order_id)
     WHERE o.customer_id = $1 ORDER BY o.ordered_on DESC, o.order_id DESC`, [c.customer_id]);
@@ -369,7 +369,7 @@ router.get('/:id(\\d+)', async (req, res) => {
       <thead><tr><th>Order #</th><th>Job</th><th>PO</th><th>Status</th><th>Date</th><th>Need by</th>${prices ? html`<th class="num">Total</th>` : ''}</tr></thead>
       <tbody>${orders.length ? orders.map((o) => html`
         <tr><td><a href="/orders/${o.order_id}">${o.order_number}</a></td><td>${o.job_name}</td><td>${o.po_number}</td>
-        <td>${statusBadge(o.status)}</td><td>${date(o.ordered_on)}</td><td>${date(o.need_by)}</td>
+        <td>${statusBadge(o.status, o.invoice_paid_at)}</td><td>${date(o.ordered_on)}</td><td>${date(o.need_by)}</td>
         ${prices ? html`<td class="num">${money(o.grand_total)}</td>` : ''}</tr>`)
       : html`<tr><td colspan="7" class="empty">No orders yet.</td></tr>`}</tbody>
     </table>`,
