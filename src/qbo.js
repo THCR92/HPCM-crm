@@ -615,26 +615,61 @@ async function depositItemId() {
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const denverDate = (d) => new Date(d || Date.now()).toLocaleDateString('en-CA', { timeZone: 'America/Denver' });
 
-// The invoice's "P.O. Number" box is one of QuickBooks' custom sales form fields, named by
-// the company (Tyler 2026-11-17). Found by name in the company's settings, checked hourly.
-const PO_NAME = /^\s*(p\.?\s*o\.?|purchase\s+order)(\s|#|$|\.|n)/i;
+// The invoice's "P.O. Number" box is a custom sales form field, named by the company
+// (Tyler 2026-11-17). Two kinds exist: the old ones (numbers 1 to 3, listed in the company's
+// settings) and QuickBooks' newer custom fields, which the API only shows on transactions read
+// with include=enhancedAllCustomFields (Tyler 2026-12-07: the PO still wasn't reaching the box).
+// Recent invoices are looked at first, because that's the box the invoice form really shows.
+const PO_NAME = /(^|[^a-z])(p\.?\s*o\.?|purchase\s*order)(?![a-z])/i;
+const ENHANCED = 'include=enhancedAllCustomFields';
 let poCache = null;
+let poInfo = { checkedAt: null, field: null, seen: [], error: null, lastSent: null };
 async function poField() {
-  if (poCache && Date.now() - poCache.at < 60 * 60 * 1000) return poCache.field;
+  // A found box is remembered for an hour; "not found" only for 5 minutes, so turning one on
+  // in QuickBooks takes effect quickly.
+  if (poCache && Date.now() - poCache.at < (poCache.field ? 60 : 5) * 60 * 1000) return poCache.field;
   let field = null;
+  const seen = new Set();
   try {
-    const prefs = (await api('GET', 'preferences')).Preferences || {};
-    const all = (prefs.SalesFormsPrefs?.CustomField || []).flatMap((g) => g.CustomField || []);
-    const on = (n) => all.some((f) => f.Name === `SalesFormsPrefs.UseSalesCustomName${n}` && f.BooleanValue);
-    const hit = all.find((f) => /SalesFormsPrefs\.SalesCustomName\d$/.test(f.Name) && PO_NAME.test(f.StringValue || '')
-      && on(f.Name.slice(-1)));
-    if (hit) field = { DefinitionId: hit.Name.slice(-1), Name: hit.StringValue };
+    const q = 'select * from Invoice orderby MetaData.LastUpdatedTime desc maxresults 25';
+    const out = await api('GET', `query?query=${encodeURIComponent(q)}&${ENHANCED}`);
+    for (const inv of out.QueryResponse?.Invoice || []) {
+      for (const f of inv.CustomField || []) {
+        if (!f.Name || !f.DefinitionId) continue;
+        seen.add(f.Name);
+        if (!field && PO_NAME.test(f.Name)) {
+          field = { DefinitionId: String(f.DefinitionId), Name: f.Name, newStyle: !/^[123]$/.test(String(f.DefinitionId)) };
+        }
+      }
+    }
+    if (!field) {
+      const prefs = (await api('GET', 'preferences')).Preferences || {};
+      const all = (prefs.SalesFormsPrefs?.CustomField || []).flatMap((g) => g.CustomField || []);
+      const on = (n) => all.some((f) => f.Name === `SalesFormsPrefs.UseSalesCustomName${n}` && f.BooleanValue);
+      for (const f of all) {
+        if (/SalesFormsPrefs\.SalesCustomName\d$/.test(f.Name) && f.StringValue && on(f.Name.slice(-1))) seen.add(f.StringValue);
+      }
+      const hit = all.find((f) => /SalesFormsPrefs\.SalesCustomName\d$/.test(f.Name) && PO_NAME.test(f.StringValue || '')
+        && on(f.Name.slice(-1)));
+      if (hit) field = { DefinitionId: hit.Name.slice(-1), Name: hit.StringValue, newStyle: false };
+    }
   } catch (err) {
     console.error('QuickBooks: couldn\'t read the P.O. Number field:', err.message);
+    poInfo = { ...poInfo, checkedAt: new Date(), error: err.message };
     return null; // try again next time
   }
   poCache = { at: Date.now(), field };
+  poInfo = { ...poInfo, checkedAt: new Date(), field, seen: [...seen], error: null };
   return field;
+}
+const poCustomField = (po, value) => ({ CustomField: [{ DefinitionId: po.DefinitionId, Name: po.Name, Type: 'StringType', StringValue: cut(value, 31) }] });
+const invoicePath = (po) => (po && po.newStyle ? `invoice?${ENHANCED}` : 'invoice');
+// After an invoice is saved: did QuickBooks keep the PO? Shown on Admin > QuickBooks.
+function notePoResult(po, sent, saved) {
+  if (!po || !sent) return;
+  const kept = (saved?.CustomField || []).some((f) => String(f.DefinitionId) === po.DefinitionId && f.StringValue === cut(sent, 31));
+  poInfo = { ...poInfo, lastSent: { at: new Date(), doc: saved?.DocNumber, kept } };
+  if (!kept) console.error(`QuickBooks: invoice ${saved?.DocNumber} came back without the PO in "${po.Name}".`);
 }
 
 async function invoiceBody(o) {
@@ -693,7 +728,7 @@ async function invoiceBody(o) {
   const ship = await shipTo(o);
   const po = o.po_number ? await poField() : null;
   return {
-    ...(po ? { CustomField: [{ DefinitionId: po.DefinitionId, Name: po.Name, Type: 'StringType', StringValue: cut(o.po_number, 31) }] } : {}),
+    ...(po ? poCustomField(po, o.po_number) : {}),
     ...(ship ? { ShipAddr: ship } : {}),
     DocNumber: o.order_number,
     // The day the order was confirmed (ordered_on), which is when it's invoiced now.
@@ -774,6 +809,7 @@ async function pushInvoice(orderId) {
     await query("UPDATE orders SET qbo_sync_status = 'pending' WHERE order_id = $1", [o.order_id]);
     o.qbo_customer_id = await pushCustomer(o.customer_id);
     const body = await invoiceBody(o);
+    const po = o.po_number ? await poField() : null;
     let existing = null;
     if (o.qbo_invoice_id) existing = (await api('GET', `invoice/${o.qbo_invoice_id}`).catch(() => null))?.Invoice || null;
     // QuickBooks may already have this order's invoice without the CRM knowing it (an
@@ -788,8 +824,9 @@ async function pushInvoice(orderId) {
       existing = same || null;
     }
     const out = existing
-      ? await api('POST', 'invoice', { ...body, Id: existing.Id, SyncToken: existing.SyncToken, sparse: true }, { ...log, op: 'update' })
-      : await api('POST', 'invoice', body, { ...log, op: 'create' });
+      ? await api('POST', invoicePath(po), { ...body, Id: existing.Id, SyncToken: existing.SyncToken, sparse: true }, { ...log, op: 'update' })
+      : await api('POST', invoicePath(po), body, { ...log, op: 'create' });
+    notePoResult(po, o.po_number, out.Invoice);
     const conn = await connection();
     await query(`UPDATE orders SET qbo_invoice_id = $1, qbo_doc_number = $2, qbo_sync_token = $3,
         qbo_sync_status = 'synced', qbo_synced_at = now(), qbo_last_error = NULL,
@@ -854,7 +891,7 @@ async function pushDeposit(orderId, pct, dollars = null) {
     const po = o.po_number ? await poField() : null;
     const what = `${pct === null ? `${money(amount)}` : `${num2(pct)}%`} deposit on order ${o.order_number}${o.job_name ? `, ${o.job_name}` : ''}`;
     const body = {
-      ...(po ? { CustomField: [{ DefinitionId: po.DefinitionId, Name: po.Name, Type: 'StringType', StringValue: cut(o.po_number, 31) }] } : {}),
+      ...(po ? poCustomField(po, o.po_number) : {}),
       ...(ship ? { ShipAddr: ship } : {}),
       DocNumber: docNumber,
       TxnDate: denverDate(),
@@ -871,8 +908,9 @@ async function pushDeposit(orderId, pct, dollars = null) {
       ...(email ? { BillEmail: { Address: cut(email, 100) } } : {}),
     };
     const out = existing
-      ? await api('POST', 'invoice', { ...body, Id: existing.Id, SyncToken: existing.SyncToken, sparse: true }, { ...log, op: 'update' })
-      : await api('POST', 'invoice', body, { ...log, op: 'create' });
+      ? await api('POST', invoicePath(po), { ...body, Id: existing.Id, SyncToken: existing.SyncToken, sparse: true }, { ...log, op: 'update' })
+      : await api('POST', invoicePath(po), body, { ...log, op: 'create' });
+    notePoResult(po, o.po_number, out.Invoice);
     await query(`UPDATE orders SET deposit_pct = $1, deposit_invoice_amount = $2, qbo_deposit_invoice_id = $3, deposit_doc_number = $4,
         deposit_invoiced_at = now(), deposit_balance = $5, deposit_paid_at = NULL, deposit_error = NULL WHERE order_id = $6`,
     [pct, amount, out.Invoice.Id, out.Invoice.DocNumber || docNumber, out.Invoice.Balance ?? amount, o.order_id]);
@@ -1053,5 +1091,5 @@ module.exports = {
   io, config, configured, redirectUri, connection, connected, later, idle,
   customerChanged, orderCompleted, newNumber, sendDeposit, pushDeposit, checkDeposits, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
   checkCustomers, checkEstimates, pullEstimate, pullEstimateById, pullEstimateByNumber, syncAllCustomers, connectUrl, finishConnect, disconnect, handleWebhook, startChecks,
-  QboError, API_BASE, poField, resetPoField: () => { poCache = null; },
+  QboError, API_BASE, poField, poStatus: () => poInfo, resetPoField: () => { poCache = null; },
 };

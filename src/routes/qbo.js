@@ -133,6 +133,7 @@ router.get('/admin/quickbooks', need('admin'), async (req, res) => {
         <dt>Customers</dt><dd>${counts.linked} matched with QuickBooks${counts.unlinked ? `, ${counts.unlinked} not yet` : ''}${
           counts.errors ? `, ${counts.errors} with a problem` : ''}</dd>
         <dt>Invoices sent</dt><dd>${orders.sent}${orders.errors ? ` (${orders.errors} with a problem)` : ''}</dd>
+        <dt>Invoice PO box</dt><dd>${poLine()}</dd>
         <dt>Webhook address</dt><dd><code>https://www.hpcmcrm.net/qbo/webhook</code>${cfg.webhookToken ? ' (verifier token set)' : ''}</dd>
       </dl>
       ${conn.last_error ? html`<div class="alert">${conn.last_error}</div>` : ''}
@@ -141,6 +142,7 @@ router.get('/admin/quickbooks', need('admin'), async (req, res) => {
         <form method="post" action="/qbo/estimate" class="inline">
           <label class="inline-date">Bring in estimate #<input name="number" required style="width:7rem"></label>
           <button class="btn">Bring in</button></form>
+        <form method="post" action="/qbo/po-check" class="inline"><button class="btn">Find PO box again</button></form>
         <form method="post" action="/qbo/connect" class="inline"><button class="btn">Connect again</button></form>
         <form method="post" action="/qbo/disconnect" class="inline"
           onsubmit="return confirm('Disconnect QuickBooks? Nothing is deleted in either place.')"><button class="btn">Disconnect</button></form>
@@ -212,6 +214,24 @@ router.post('/qbo/estimate', need('admin'), async (req, res) => {
   } catch (err) {
     return back(res, err.message, 'error');
   }
+});
+
+// Where the order's PO goes on the invoice (Tyler 2026-12-07), so a missing box can be seen here.
+function poLine() {
+  const st = qbo.poStatus();
+  if (st.error) return html`Couldn't check: ${st.error}`;
+  if (!st.checkedAt) return 'Not checked yet (checked when the next invoice with a PO is sent, or press "Find PO box again")';
+  const sent = st.lastSent ? html` Last invoice with a PO (${st.lastSent.doc}): ${st.lastSent.kept ? 'QuickBooks kept it' : 'QuickBooks did NOT keep it'}.` : '';
+  if (st.field) return html`Filled in "${st.field.Name}" (${st.field.newStyle ? 'QuickBooks custom field' : `old-style custom field ${st.field.DefinitionId}`}).${sent}`;
+  return html`Not found. QuickBooks needs an invoice custom field named "PO Number" turned on for invoices.${
+    st.seen.length ? html` Fields QuickBooks showed: ${st.seen.join(', ')}.` : ' QuickBooks showed no custom fields.'} The PO still goes in the invoice message.`;
+}
+
+router.post('/qbo/po-check', need('admin'), async (req, res) => {
+  if (!(await qbo.connected())) return back(res, 'QuickBooks isn\'t connected.', 'error');
+  qbo.resetPoField();
+  const f = await qbo.poField();
+  back(res, f ? `Found the PO box: "${f.Name}".` : 'Didn\'t find a PO box on QuickBooks invoices. See "Invoice PO box" below.', f ? undefined : 'error');
 });
 
 router.post('/qbo/sync', need('admin'), async (req, res) => {

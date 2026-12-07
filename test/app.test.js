@@ -1297,6 +1297,7 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     const body = opts.body ? JSON.parse(opts.body) : null;
     if (path === `companyinfo/${realm}`) return reply(200, { CompanyInfo: { CompanyName: 'Sandbox Co' } });
     // The company's invoice custom fields: #2 is turned on and named "P.O. Number".
+    if (path === 'preferences' && qb.noPrefs) return reply(200, { Preferences: {} });
     if (path === 'preferences') return reply(200, { Preferences: { SalesFormsPrefs: { CustomField: [
       { CustomField: [{ Name: 'SalesFormsPrefs.UseSalesCustomName1', Type: 'BooleanType', BooleanValue: false },
         { Name: 'SalesFormsPrefs.UseSalesCustomName2', Type: 'BooleanType', BooleanValue: true }] },
@@ -1308,7 +1309,7 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     if (path === 'customer') return reply(200, { Customer: save(qb.customers, body) });
     if (path === 'item') return reply(200, { Item: save(qb.items, body) });
     if (path === 'account') return reply(200, { Account: save(qb.accounts, body) });
-    if (path === 'invoice') return reply(200, { Invoice: save(qb.invoices, body) });
+    if (path === 'invoice') { qb.lastInvoiceUrl = url; return reply(200, { Invoice: save(qb.invoices, body) }); }
     let m = path.match(/^(customer|invoice|estimate)\/([\w-]+)$/);
     if (m) {
       const rec = { customer: qb.customers, invoice: qb.invoices, estimate: qb.estimates }[m[1]].get(m[2]);
@@ -1328,6 +1329,11 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
         return reply(200, { QueryResponse: { [m[1]]: hits } });
       }
       if (/from Customer startposition/.test(q)) return reply(200, { QueryResponse: { Customer: [...qb.customers.values()] } });
+      // Recent invoices, read with the newer custom fields, to find the PO box.
+      if (/from Invoice orderby/.test(q)) {
+        assert.strictEqual(u.searchParams.get('include'), 'enhancedAllCustomFields');
+        return reply(200, { QueryResponse: { Invoice: qb.poInvoices || [...qb.invoices.values()] } });
+      }
       m = q.match(/from Invoice where DocNumber = '([^']*)'/);
       if (m) return reply(200, { QueryResponse: { Invoice: [...qb.invoices.values()].filter((i) => i.DocNumber === m[1]) } });
       m = q.match(/from Estimate where DocNumber = '([^']*)'/);
@@ -1502,6 +1508,24 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     assert.match(inv.CustomerMemo.value, /Job: Barn\nPO: PO-7/);
     // The PO also fills the invoice's own "P.O. Number" box (Tyler 2026-11-17).
     assert.deepStrictEqual(inv.CustomField, [{ DefinitionId: '2', Name: 'P.O. Number', Type: 'StringType', StringValue: 'PO-7' }]);
+    assert.ok(!qb.lastInvoiceUrl.includes('enhancedAllCustomFields'));
+    // A company on QuickBooks' newer custom fields: the box only shows on invoices read with
+    // include=enhancedAllCustomFields, and is written the same way (Tyler 2026-12-07).
+    qb.poInvoices = [{ Id: '1', CustomField: [{ DefinitionId: '1000000002', Name: 'Customer PO #', Type: 'StringType' }] }];
+    assert.match(await form('/qbo/po-check', {}), /Found the PO box: "Customer PO #"/);
+    await qbo.pushInvoice(id);
+    assert.deepStrictEqual(qb.invoices.get(o.qbo_invoice_id).CustomField,
+      [{ DefinitionId: '1000000002', Name: 'Customer PO #', Type: 'StringType', StringValue: 'PO-7' }]);
+    assert.ok(qb.lastInvoiceUrl.includes('include=enhancedAllCustomFields'));
+    assert.match(await (await fetch(`${base}/admin/quickbooks`)).text(), /Filled in "Customer PO #" \(QuickBooks custom field\)\. Last invoice with a PO \(HP-\d+\): QuickBooks kept it/);
+    // No PO box anywhere: the page says which fields QuickBooks has.
+    qb.poInvoices = [{ Id: '1', CustomField: [{ DefinitionId: '1000000003', Name: 'Crew lead', Type: 'StringType' }] }];
+    const prefsWere = qb.noPrefs; qb.noPrefs = true;
+    assert.match(await form('/qbo/po-check', {}), /Didn't find a PO box/);
+    assert.match(await (await fetch(`${base}/admin/quickbooks`)).text(), /Not found\..*Fields QuickBooks showed: Crew lead/s);
+    qb.noPrefs = prefsWere;
+    qb.poInvoices = [];
+    qbo.resetPoField();
     assert.ok([...qb.items.values()].some((i) => i.IncomeAccountRef.value === '79'));
     assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /In QuickBooks as invoice/);
     // A customer's invoice email wins over the order's (Capitol Roofing, Tyler 2026-11-20).
