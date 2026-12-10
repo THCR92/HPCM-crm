@@ -173,7 +173,7 @@ CREATE TABLE products (
     taxable             boolean       NOT NULL DEFAULT true,
     income_account      text,                                   -- informational; QBO Item holds the account
     -- QuickBooks Online link
-    qbo_item_id         text          UNIQUE,
+    qbo_item_id         text,         -- several items may share one QuickBooks product (migration 091)
     qbo_item_name       text,                                   -- Item.Name (max 100 chars)
     active              boolean       NOT NULL DEFAULT true,
     created_at          timestamptz   NOT NULL DEFAULT now(),

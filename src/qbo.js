@@ -1112,7 +1112,7 @@ function startChecks() {
 
 module.exports = {
   io, config, configured, redirectUri, connection, connected, later, idle,
-  customerChanged, orderCompleted, newNumber, sendDeposit, pushDeposit, checkDeposits, checkInvoicesPaid, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
+  productItem, customerChanged, orderCompleted, newNumber, sendDeposit, pushDeposit, checkDeposits, checkInvoicesPaid, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
   checkCustomers, checkEstimates, pullEstimate, pullEstimateById, pullEstimateByNumber, syncAllCustomers, connectUrl, finishConnect, disconnect, handleWebhook, startChecks,
   QboError, API_BASE, poField, poStatus: () => poInfo, resetPoField: () => { poCache = null; },
 };

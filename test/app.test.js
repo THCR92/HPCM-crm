@@ -1531,6 +1531,16 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     qb.noPrefs = prefsWere;
     qb.poInvoices = [];
     qbo.resetPoField();
+    // Two price list items that land on the same QuickBooks product both use it (Tyler 2026-12-10:
+    // "duplicate key value violates unique constraint products_qbo_item_id_key").
+    {
+      const { rows: [linked] } = await query('SELECT product_id, name, qbo_item_id, COALESCE(qbo_item_name, name) AS qn FROM products WHERE qbo_item_id IS NOT NULL LIMIT 1');
+      const { rows: [other] } = await query('SELECT product_id, sku, taxable, category FROM products WHERE qbo_item_id IS NULL LIMIT 1');
+      const shared = await qbo.productItem({ product_id: other.product_id, qbo_item_name: linked.qn, product_name: 'x',
+        category: other.category, product_taxable: other.taxable, sku: other.sku });
+      assert.strictEqual(shared, linked.qbo_item_id);
+      await query('UPDATE products SET qbo_item_id = NULL WHERE product_id = $1', [other.product_id]);
+    }
     // Paid in QuickBooks shows in the CRM (Tyler 2026-12-07): owed first, then Paid.
     qb.invoices.get(o.qbo_invoice_id).Balance = 120;
     await qbo.checkInvoicesPaid();
