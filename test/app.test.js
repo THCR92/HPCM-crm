@@ -1341,6 +1341,8 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
       }
       m = q.match(/from Invoice where DocNumber = '([^']*)'/);
       if (m) return reply(200, { QueryResponse: { Invoice: [...qb.invoices.values()].filter((i) => i.DocNumber === m[1]) } });
+      m = q.match(/from (CreditMemo|SalesReceipt|RefundReceipt) where DocNumber = '([^']*)'/);
+      if (m) return reply(200, { QueryResponse: { [m[1]]: (qb.otherDocs || []).filter((d) => d.type === m[1] && d.DocNumber === m[2]) } });
       m = q.match(/from Estimate where DocNumber = '([^']*)'/);
       if (m) return reply(200, { QueryResponse: { Estimate: [...qb.estimates.values()].filter((e) => e.DocNumber === m[1]) } });
     }
@@ -1585,6 +1587,23 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     assert.match(renum.internal_notes, new RegExp(`Was ${o.order_number}`));
     assert.strictEqual(qb.invoices.get(renum.qbo_invoice_id).DocNumber, renum.order_number);
     assert.strictEqual(qb.invoices.get(o.qbo_invoice_id).CustomerRef.value, 'someone-else', 'other invoice untouched');
+    // The number on a credit memo (HP-10087, Tyler 2026-12-17): explained, and "Use a new number" offered.
+    qb.invoices.delete(renum.qbo_invoice_id);
+    await query('UPDATE orders SET qbo_invoice_id = NULL WHERE order_id = $1', [id]);
+    const { rows: [{ n: skip2 }] } = await query("SELECT 'HP-' || (last_value + 1) AS n FROM order_number_seq");
+    qb.otherDocs = [{ type: 'CreditMemo', DocNumber: renum.order_number, CustomerRef: { value: '9', name: 'Credit Co' } },
+      { type: 'SalesReceipt', DocNumber: skip2 }];
+    await assert.rejects(qbo.pushInvoice(id), /already has a credit memo numbered .* for Credit Co/);
+    assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /Use a new number/);
+    // QuickBooks' own duplicate-number answer shows the button too.
+    await query("UPDATE orders SET qbo_last_error = 'Duplicate Document Number Error : You must specify a different number.' WHERE order_id = $1", [id]);
+    assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /Use a new number/);
+    await form(`/orders/${id}/qbo-renumber`, {});
+    await qbo.idle();
+    var { rows: [renum2] } = await query('SELECT order_number, qbo_sync_status, qbo_invoice_id FROM orders WHERE order_id = $1', [id]);
+    assert.ok(![renum.order_number, skip2].includes(renum2.order_number), 'skips numbers on receipts too');
+    assert.strictEqual(renum2.qbo_sync_status, 'synced');
+    qb.otherDocs = [];
     assert.deepStrictEqual(inv.ShipAddr && [inv.ShipAddr.City, inv.ShipAddr.CountrySubDivisionCode], ['Cheyenne', 'WY'], 'pickups are taxed at the shop');
     const page = await (await fetch(`${base}/admin/quickbooks`)).text();
     assert.match(page, /Connected to Sandbox Co/);
@@ -1599,8 +1618,8 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
       [[sample.customer_id, pulled.customer_id, customerId]])).rows[0].n, 2);
     // An invoiced (test) order can only be deleted once its QuickBooks invoice is voided or deleted.
     await query("UPDATE orders SET status = 'invoiced' WHERE order_id = $1", [id]);
-    assert.match(await form(`/orders/${id}/delete`, { confirm: 'DELETE' }), new RegExp(`void invoice ${renum.order_number} in QuickBooks first`));
-    Object.assign(qb.invoices.get(renum.qbo_invoice_id), { TotalAmt: 0, PrivateNote: 'Voided' });
+    assert.match(await form(`/orders/${id}/delete`, { confirm: 'DELETE' }), new RegExp(`void invoice ${renum2.order_number} in QuickBooks first`));
+    Object.assign(qb.invoices.get(renum2.qbo_invoice_id), { TotalAmt: 0, PrivateNote: 'Voided' });
     assert.strictEqual(await form(`/orders/${id}/delete`, { confirm: 'DELETE' }), '/orders');
 
     // Deposit invoice before buying materials (Tyler 2026-11-24): its own invoice for half the

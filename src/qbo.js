@@ -822,6 +822,13 @@ async function pushInvoice(orderId) {
           + 'Press "Use a new number" to give this order the next free number, or change that invoice in QuickBooks and press Send again.');
       }
       existing = same || null;
+      // The number can also be on a credit memo or a receipt (HP-10087 was a credit memo,
+      // Tyler 2026-12-17): QuickBooks won't let an invoice share it.
+      const other = !existing && await otherDocWithNumber(o.order_number);
+      if (other) {
+        throw new QboError(`QuickBooks already has a ${other.label} numbered ${o.order_number}${other.customer ? ` for ${other.customer}` : ''}. `
+          + 'Press "Use a new number" to give this order the next free number.');
+      }
     }
     const out = existing
       ? await api('POST', invoicePath(po), { ...body, Id: existing.Id, SyncToken: existing.SyncToken, sparse: true }, { ...log, op: 'update' })
@@ -965,6 +972,17 @@ async function checkInvoicesPaid(orderId = null) {
 // When the order's number is already on another customer's invoice in QuickBooks
 // (QuickBooks counts up from the last HP number for invoices typed in there), the order
 // takes the next HP number that neither the CRM nor QuickBooks has used (Tyler 2026-11-16).
+// Sales forms other than invoices that share QuickBooks' numbering: a credit memo, sales
+// receipt or refund receipt with this number blocks an invoice from using it.
+const OTHER_DOCS = [['CreditMemo', 'credit memo'], ['SalesReceipt', 'sales receipt'], ['RefundReceipt', 'refund receipt']];
+async function otherDocWithNumber(n) {
+  for (const [entity, label] of OTHER_DOCS) {
+    const [doc] = (await select(`select Id, CustomerRef from ${entity} where DocNumber = ${quote(n)}`))[entity] || [];
+    if (doc) return { label, customer: doc.CustomerRef?.name || null };
+  }
+  return null;
+}
+
 async function renumberOrder(orderId) {
   const { rows: [o] } = await query('SELECT order_number, qbo_invoice_id FROM orders WHERE order_id = $1', [orderId]);
   if (!o || o.qbo_invoice_id) return null;
@@ -972,8 +990,9 @@ async function renumberOrder(orderId) {
     const { rows: [{ n }] } = await query("SELECT 'HP-' || nextval('order_number_seq') AS n");
     if ((await query('SELECT 1 FROM orders WHERE order_number = $1', [n])).rows.length) continue;
     if (((await select(`select Id from Invoice where DocNumber = ${quote(n)}`)).Invoice || []).length) continue;
+    if (await otherDocWithNumber(n)) continue;
     await query(`UPDATE orders SET order_number = $1, internal_notes = concat_ws(E'\n', internal_notes, $2::text)
-      WHERE order_id = $3`, [n, `Was ${o.order_number} (that number was already on another QuickBooks invoice).`, orderId]);
+      WHERE order_id = $3`, [n, `Was ${o.order_number} (that number was already used in QuickBooks).`, orderId]);
     return n;
   }
   throw new QboError('Couldn\'t find an unused invoice number in QuickBooks.');

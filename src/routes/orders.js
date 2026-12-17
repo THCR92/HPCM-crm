@@ -1565,7 +1565,8 @@ async function qboLine(o) {
   if (!APPROVED.concat('invoiced').includes(o.status)) return '';
   const retry = can('approve') || can('status') ? html` <form method="post" action="/orders/${o.order_id}/qbo" class="inline">
     <button class="btn small">${o.qbo_invoice_id ? 'Send again' : 'Send to QuickBooks'}</button></form>` : '';
-  const taken = !o.qbo_invoice_id && /already has an invoice numbered/.test(o.qbo_last_error || '') && (can('approve') || can('status'))
+  // The number is taken in QuickBooks: by another customer's invoice, a credit memo or a receipt.
+  const taken = !o.qbo_invoice_id && /already has an? [\w ]+ numbered|Duplicate Document Number/i.test(o.qbo_last_error || '') && (can('approve') || can('status'))
     ? html` <form method="post" action="/orders/${o.order_id}/qbo-renumber" class="inline"
         onsubmit="return confirm('Give this order the next free HP number and send it to QuickBooks? The other invoice is left alone.')">
       <button class="btn small primary">Use a new number</button></form>` : '';
