@@ -9,6 +9,7 @@ const { RUNNABLE, footage, runError } = require('../production');
 const { syncOrderSupplies } = require('../supplies');
 const MaterialOrders = require('../material-orders');
 const TrimPrice = require('../../public/trim-price');
+const CoilNeed = require('../../public/coil-need');
 const qbo = require('../qbo');
 const mail = require('../mail');
 const { quotePdf, drawingFiles } = require('../quote-pdf');
@@ -79,6 +80,10 @@ async function loadOrder(id) {
            EXISTS (SELECT 1 FROM order_attachments a WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof) AS has_drawing, p.gauge_id AS product_gauge_id, p.girth_in AS product_girth_in,
            p.flat_extra_in AS product_flat_extra,
            (SELECT pp.coil_extra_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS coil_extra,
+           (SELECT pp.coil_width_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS coil_width,
+           -- Coil needed lists the color with its supplier: that's the coil to pull (Tyler 2026-12-22).
+           col.name || CASE WHEN col.finish <> 'smooth' THEN ' (' || col.finish_label || ')' ELSE '' END
+             || COALESCE(', ' || col.supplier_name, '') AS coil_color,
            (SELECT pp.seam_type FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS seam_type,
            (SELECT pp.has_rib FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS has_rib,
            g.gauge,
@@ -119,7 +124,7 @@ async function loadCatalog() {
            p.needs_pitch AS pitches, p.is_cut_to_length, p.standard_length_in, p.max_length_in, p.girth_in AS girth, p.no_color, p.needs_dims, p.needs_drawing,
            p.flat_extra_in AS flat_extra, p.price_per_flat_in AS rate, cp.unit_price AS price,
            pp.coverage_width_in AS cov, pp.min_coverage_in AS cov_min, pp.max_coverage_in AS cov_max, pp.coil_extra_in AS coil_extra,
-           pp.fastening::text AS fastening, p.profile_id, pp.name AS profile_name, g.gauge,
+           pp.coil_width_in AS coil_width, pp.fastening::text AS fastening, p.profile_id, pp.name AS profile_name, g.gauge,
            pp.seam_type, pp.has_rib, pp.picture, pp.blurb,
            pp.closure_product_id AS closure_id, pp.outer_closure_product_id AS outer_closure_id, pp.vented_closure_product_id AS vented_closure_id
     FROM products p
@@ -659,7 +664,7 @@ function formPage(res, { title, order, catalog }) {
     <h1>${title}</h1>
     <div id="order-form" class="order-form"><p class="muted">Loading…</p></div>
     <script>window.ORDER_FORM = ${jsonForScript({ order, ...catalog })};</script>`,
-    scripts: ['/combo.js', '/screws.js', '/trim-price.js', '/order-form.js', '/vendor/pdfjs/pdf.min.js', '/line-pdfs.js'],
+    scripts: ['/combo.js', '/screws.js', '/trim-price.js', '/coil-need.js', '/order-form.js', '/vendor/pdfjs/pdf.min.js', '/line-pdfs.js'],
   }));
 }
 
@@ -1187,11 +1192,27 @@ router.get('/:id(\\d+)', async (req, res) => {
     await query('UPDATE orders SET staff_seen_at = now() WHERE order_id = $1', [o.order_id]);
   }
 
+  // Linear feet of coil each line takes (public/coil-need.js, Tyler 2026-12-22).
+  const coilLine = (i) => ({ category: i.category, pieces: i.pieces, length_in: i.length_in, width_in: i.width_in,
+    girth: i.product_girth_in, coil_extra: i.coil_extra, coil_width: i.coil_width, gauge: i.gauge, color_id: i.color_id });
   const sectionTotals = (items) => {
     const sq = items.filter((i) => i.pricing_unit === 'sqft').reduce((a, i) => a + i.billable_qty, 0);
     const lf = items.filter((i) => i.pricing_unit === 'lf').reduce((a, i) => a + i.billable_qty, 0);
-    return [sq ? `${num(sq)} sq ft` : '', lf ? `${num(lf)} LF` : ''].filter(Boolean).join(' · ');
+    const coil = items.reduce((a, i) => a + ((CoilNeed.lineCoil(coilLine(i)) || {}).lf || 0), 0);
+    return [sq ? `${num(sq)} sq ft` : '', lf ? `${num(lf)} LF` : '', coil ? `${num(Math.round(coil * 10) / 10)}' of coil` : '']
+      .filter(Boolean).join(' · ');
   };
+  const allItems = o.sections.flatMap((s) => s.items);
+  const coilRows = CoilNeed.totals(allItems.map(coilLine));
+  const coilName = (id) => (allItems.find((i) => i.color_id === id) || {}).coil_color || 'Color';
+  const coilNeeded = coilRows.length ? html`
+      <h3 class="area">Coil needed</h3>
+      <table class="lines coil-need">
+        <thead><tr><th>Color</th><th>Gauge</th><th>Coil width</th><th class="num">Linear feet</th></tr></thead>
+        <tbody>${coilRows.map((t) => html`<tr><td>${coilName(t.color_id)}</td><td>${t.gauge ? `${t.gauge} ga` : ''}</td>
+          <td>${t.width ? `${CoilNeed.inches(t.width)}"` : html`<span class="muted">not set</span>`}</td>
+          <td class="num">${num(t.lf)}'</td></tr>`)}</tbody>
+      </table>` : '';
   const nextStatuses = allowedStatuses(o.status);
   const prices = can('prices');
   // Each-priced pieces cut to a length are billed in standard lengths: "7.2 × 10'".
@@ -1285,6 +1306,7 @@ router.get('/:id(\\d+)', async (req, res) => {
           <td class="done-col">${doneCell(o, i)}</td></tr>${lineDrawings(o, i)}`)
         : html`<tr><td colspan="7" class="empty">Nothing in this section.</td></tr>`}</tbody>
       </table>`)}
+      ${coilNeeded}
 
       <div class="sheet-foot">
         <div>

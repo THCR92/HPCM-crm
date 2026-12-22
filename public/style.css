@@ -530,3 +530,5 @@ ul.plain li:last-child { border-bottom: 0; }
 .unit-pick { flex: none; width: auto; }
 .gauge-pick { width: auto; margin-left: .3rem; } .gauge-one { margin-left: .4rem; }
 .fam-head td { background: #f4f6f9; border-bottom: 0; } .fam-member td:first-child { padding-left: 1.6rem; }
+.coil-box { margin: 1rem 0; }
+.coil-box h3 { margin-top: 0; }

@@ -756,15 +756,41 @@
       <button type="button" class="btn" data-act="add-section">+ Add section</button>
       <div class="section screws" id="closures-box"><div id="closures-auto"></div>${extraHtml('Closures')}</div>
       <div class="section screws" id="screws-box"><div id="screws-auto">${screwControlsHtml()}</div>${extraHtml('Screws')}</div>
+      ${portal ? '' : '<div class="card coil-box" id="coil-box" hidden></div>'}
       ${footerHtml()}`;
     recompute();
   }
 
+  // The coil a line takes (public/coil-need.js), for the section totals and Coil needed box.
+  function coilLine(row) {
+    const p = productById.get(Number(row.product_id));
+    if (!p) return null;
+    return { category: p.category, pieces: row.pieces, length_in: lengthIn(row), width_in: row.width_in, girth: p.girth,
+      coil_extra: p.coil_extra, coil_width: p.coil_width, gauge: p.gauge, color_id: Number(row.color_id) || null };
+  }
+  function coilBox(coilLines) {
+    const box = root.querySelector('#coil-box');
+    if (!box) return;
+    const rows = window.CoilNeed.totals(coilLines);
+    box.hidden = !rows.length;
+    box.innerHTML = rows.length ? `<h3>Coil needed</h3><table class="list coil-need"><thead><tr><th>Color</th><th>Gauge</th>
+      <th>Coil width</th><th class="num">Linear feet</th></tr></thead><tbody>${rows.map((t) => {
+      const c = colorById.get(t.color_id) || (order.hidden_colors || []).find((x) => x.id === t.color_id);
+      return `<tr><td>${esc(c ? `${c.name}${c.supplier ? ` (${c.supplier})` : ''}` : 'Color')}</td><td>${t.gauge ? `${t.gauge} ga` : ''}</td>
+        <td>${t.width ? `${window.CoilNeed.inches(t.width)}"` : '<span class="muted">not set</span>'}</td>
+        <td class="num">${fmt(t.lf)}'</td></tr>`;
+    }).join('')}</tbody></table>` : '';
+  }
+
   function recompute() {
     let sqft = 0; let lf = 0; let lines = 0; let taxable = 0;
+    const coilLines = [];
     state.sections.forEach((s, si) => {
-      let sSq = 0; let sLf = 0;
+      let sSq = 0; let sLf = 0; let sCoil = 0;
       s.items.forEach((row, ii) => {
+        const cl = portal ? null : coilLine(row);
+        const cc = cl && window.CoilNeed.lineCoil(cl);
+        if (cc) { sCoil += cc.lf; coilLines.push(cl); }
         const tr = root.querySelector(`tr[data-s="${si}"][data-i="${ii}"]`);
         const c = compute(row);
         tr.querySelector('.billed').textContent = !c.unit ? ''
@@ -781,8 +807,10 @@
       });
       sqft += sSq; lf += sLf;
       root.querySelector(`fieldset[data-s="${si}"] .section-total`).textContent =
-        [sSq ? `${fmt(round2(sSq))} sq ft` : '', sLf ? `${fmt(round2(sLf))} LF` : ''].filter(Boolean).join(' · ');
+        [sSq ? `${fmt(round2(sSq))} sq ft` : '', sLf ? `${fmt(round2(sLf))} LF` : '',
+          sCoil ? `${fmt(Math.round(sCoil * 10) / 10)}' of coil` : ''].filter(Boolean).join(' · ');
     });
+    coilBox(coilLines);
     const figured = hasClosurePanels() ? window.Screws.closures(panelLines(), priced().products, state.header.closures)
       : { lines: [], missing: [] };
     state.closures = { figured: figured.lines, missing: figured.missing,

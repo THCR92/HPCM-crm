@@ -503,6 +503,39 @@ test('trim widths are flat widths; the piece price follows the width ($3.40 per 
   assert.strictEqual(piecePrice(r24, 25), 100);
 });
 
+test('coil needed: linear feet per section and per color, gauge and coil width (Tyler 2026-12-22)', async () => {
+  const C = require('../public/coil-need');
+  // Board & Batten 13.5" coverage takes 17-1/8" coil; 10 panels x 12' = 120 ft.
+  assert.deepStrictEqual(C.lineCoil({ category: 'panel', pieces: 10, length_in: 144, width_in: 13.5, coil_extra: 3.625 }), { width: 17.125, lf: 120 });
+  // Through-fastened panel with no coil width set: feet known, width not.
+  assert.deepStrictEqual(C.lineCoil({ category: 'panel', pieces: 3, length_in: 120, width_in: 36 }), { width: null, lf: 30 });
+  // Trim 11.5" flat: 4 across a 48" coil, so 10 pieces x 10' = 3 lengths = 30 ft.
+  assert.deepStrictEqual(C.lineCoil({ category: 'trim', pieces: 10, length_in: 120, width_in: 11.5 }), { width: 48, lf: 30 });
+  assert.strictEqual(C.lineCoil({ category: 'accessory', pieces: 3, length_in: 120 }), null);
+  assert.strictEqual(C.inches(17.125), '17-1/8');
+  const t = C.totals([
+    { category: 'trim', pieces: 10, length_in: 120, width_in: 11.5, color_id: 5 },
+    { category: 'trim', pieces: 2, length_in: 120, width_in: 25, gauge: 26, color_id: 5 },
+    { category: 'panel', pieces: 10, length_in: 144, width_in: 13.5, coil_extra: 3.625, gauge: 24, color_id: 5 },
+  ]);
+  assert.deepStrictEqual(t, [{ color_id: 5, gauge: 24, width: 17.125, lf: 120 }, { color_id: 5, gauge: 26, width: 48, lf: 50 }]);
+
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Test ' || gen_random_uuid()) RETURNING customer_id");
+  const ridge = await productId('TRM-RIDGE-26');
+  const { rows: [col] } = await query(`SELECT c.color_id, c.name, s.name AS supplier FROM colors c JOIN suppliers s USING (supplier_id)
+    WHERE c.active ORDER BY c.color_id LIMIT 1`);
+  const res = await post('/orders', { customer_id: c.customer_id, sections: [{ area: 'trim', items: [
+    { product_id: ridge, color_id: col.color_id, pieces: 7, length_in: 120, width_in: 14, unit_price: 47.6 }] }] });
+  const out = await res.json();
+  assert.ok(out.ok, out.error);
+  const page = await (await fetch(`${base}${out.redirect}`)).text();
+  // 14" flat: 3 across 48", 7 pieces = 3 lengths of 10' = 30 ft.
+  assert.match(page, /30&#39; of coil/);
+  assert.match(page, /Coil needed/);
+  assert.ok(page.includes(`${col.name}`) && page.includes(col.supplier.replace(/&/g, '&amp;')));
+  assert.match(page, /48&quot;<\/td>\s*<td class="num">30'/);
+});
+
 test('sales tax on taxable materials after discount; exempt customers pay none; customer copy', async () => {
   const { rows: [c] } = await query(
     "INSERT INTO customers (display_name, email) VALUES ('Test ' || gen_random_uuid(), 'buyer@example.com') RETURNING customer_id");
