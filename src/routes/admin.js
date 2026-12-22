@@ -240,6 +240,8 @@ async function productForm(res, p, error, back) {
       <label class="check"><input type="checkbox" name="no_color" value="1" ${p.no_color ? 'checked' : ''}> No color (this item doesn't come in colors)</label>
       <label class="check"><input type="checkbox" name="needs_dims" value="1" ${p.needs_dims ? 'checked' : ''}> Made to fit: each line needs the size (top and side height) and a drawing</label>
       <label class="check"><input type="checkbox" name="needs_drawing" value="1" ${p.needs_drawing ? 'checked' : ''}> Each line needs a drawing uploaded before it's ordered</label>
+      <label>Coil base metal <span class="muted small">(blank = any; only coil on this metal is reserved)</span><input name="substrate" value="${p.substrate || ''}" list="substrates" placeholder="any">
+        <datalist id="substrates"><option value="Galvalume"><option value="Galvanized"><option value="Aluminum"><option value="Copper"></datalist></label>
       <label class="check"><input type="checkbox" name="taxable" value="1" ${p.taxable !== false ? 'checked' : ''}> Taxable</label>
       <label class="check"><input type="checkbox" name="track_stock" value="1" ${p.track_stock ? 'checked' : ''}> Count on hand (Supplies page)</label>
       <label class="check"><input type="checkbox" name="stock_by_color" value="1" ${p.stock_by_color ? 'checked' : ''}> Count each color separately</label>
@@ -275,6 +277,7 @@ const productFromBody = (b) => ({
   no_color: b.no_color === '1',
   needs_dims: b.needs_dims === '1',
   needs_drawing: b.needs_drawing === '1',
+  substrate: String(b.substrate || '').trim().slice(0, 40) || null,
   taxable: b.taxable === '1',
   active: b.active === '1',
   track_stock: b.track_stock === '1',
@@ -298,7 +301,7 @@ const dbProblem = (err) => (err.code === '23505' ? 'Another product already uses
   : err.code === '23514' ? 'Those settings don\'t fit together (a panel needs a profile and gauge; custom trim is per sq ft).' : null);
 
 const COLS = ['name', 'sku', 'category', 'pricing_unit', 'profile_id', 'gauge_id', 'standard_length_in',
-  'max_length_in', 'girth_in', 'price_per_flat_in', 'is_cut_to_length', 'taxable', 'track_stock', 'stock_by_color', 'is_rental', 'needs_pitch', 'no_color', 'needs_dims', 'needs_drawing'];
+  'max_length_in', 'girth_in', 'price_per_flat_in', 'is_cut_to_length', 'taxable', 'track_stock', 'stock_by_color', 'is_rental', 'needs_pitch', 'no_color', 'needs_dims', 'needs_drawing', 'substrate'];
 
 router.get('/admin/products/new', need('catalog'), async (req, res) => {
   // "Copy" on the Price list: a new product that starts with another one's settings and price.
@@ -375,7 +378,7 @@ router.post('/admin/products/:id(\\d+)/gauges', need('catalog'), async (req, res
   if ((await query('SELECT 1 FROM products WHERE sku = $1', [sku])).rows.length) sku = `${sku}-${Date.now() % 100000}`;
   const copy = ['category', 'pricing_unit', 'profile_id', 'trim_type_id', 'is_cut_to_length', 'standard_length_in', 'pack_size',
     'taxable', 'income_account', 'girth_in', 'max_length_in', 'flat_extra_in', 'track_stock', 'stock_by_color', 'is_rental',
-    'bundle_size', 'needs_pitch', 'no_color', 'needs_dims', 'needs_drawing'];
+    'bundle_size', 'needs_pitch', 'no_color', 'needs_dims', 'needs_drawing', 'substrate'];
   // List price: the per-piece price at the same flat width when priced by the inch.
   const list = rate ? (p.unit_price !== null ? Math.round((Number(p.unit_price) / Number(p.price_per_flat_in)) * price * 100) / 100 : null) : price;
   await tx(async (db) => {

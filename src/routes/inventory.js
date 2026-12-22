@@ -4,6 +4,7 @@ const { query, tx } = require('../db');
 const { html, layout, money, num, date, printButton, printedLine } = require('../html');
 const { feetInches } = require('../length');
 const { footage, undoRun, runError } = require('../production');
+const Reservations = require('../reservations');
 const { can, need, userName } = require('../auth');
 
 const router = require('../async-router')();
@@ -40,16 +41,175 @@ async function colorOptions(selected) {
 // ---------------------------------------------------------------------------
 // Coils
 // ---------------------------------------------------------------------------
+// ---- Coil reservations (Tyler 2026-12-22): shortages, coil on the way, waste allowance ----
+const SUBSTRATES = html`<datalist id="substrates"><option value="Galvalume"><option value="Galvanized"><option value="Aluminum"><option value="Copper"></datalist>`;
+const CATEGORY_LABEL = { panel: 'Panels', trim: 'Trim', custom_trim: 'Custom trim', downspout: 'Gutter supplies', flat_sheet: 'Flat sheets' };
+
+function shortageTable(rows) {
+  if (!rows.length) return '';
+  return html`<h2 id="short">Short for orders</h2>
+    <p class="muted small">Order lines that need more coil than is free on hand or on the way. Receive a coil, add coil on the way, or reserve by hand on the order.</p>
+    <table class="list">
+      <thead><tr><th>Order</th><th>Need by</th><th>Line</th><th>Coil</th><th class="num">Needs</th><th class="num">Short</th></tr></thead>
+      <tbody>${rows.map((r) => html`<tr><td><a href="/orders/${r.order_id}#coil-reserved">${r.order_number}</a></td><td>${date(r.need_by)}</td>
+        <td>${r.line_no}. ${r.product_name}</td><td>${r.color_label}, ${r.gauge} ga, ${num(r.width_in, 3)}"${r.substrate ? `, ${r.substrate}` : ''}</td>
+        <td class="num">${lf(r.need_lf)}</td><td class="num"><strong class="warn-text">${lf(r.short_lf)}</strong></td></tr>`)}</tbody>
+    </table>`;
+}
+
+function incomingSection(rows, gauges, colorOpts) {
+  return html`<h2 id="incoming">Coil on the way</h2>
+    ${rows.length ? html`<table class="list">
+      <thead><tr><th>Color</th><th>Gauge</th><th class="num">Width</th><th class="num">Feet</th><th class="num">Reserved</th><th>Due</th><th>PO</th><th>For</th>${can('inventory') ? html`<th></th>` : ''}</tr></thead>
+      <tbody>${rows.map((i) => html`<tr><td>${i.color_label}${i.substrate ? html` <span class="muted small">${i.substrate}</span>` : ''}</td><td>${i.gauge}</td>
+        <td class="num">${num(i.width_in, 3)}"</td><td class="num">${lf(i.lf)}</td><td class="num">${Number(i.reserved_lf) ? lf(i.reserved_lf) : ''}</td>
+        <td>${i.expected_on ? date(i.expected_on) : html`<span class="muted">not set</span>`}</td><td>${i.supplier_po || ''}</td><td>${i.for_orders || ''}</td>
+        ${can('inventory') ? html`<td class="num">
+          <form method="post" action="/coils/incoming/${i.incoming_id}/receive" class="inline">
+            <input name="coil_tag" placeholder="Coil tag" required size="8"> <input name="lf" type="number" step="0.1" min="1" placeholder="${num(i.lf, 0)} LF" style="width:6rem">
+            <button class="btn small primary">Received</button></form>
+          <form method="post" action="/coils/incoming/${i.incoming_id}/cancel" class="inline" onsubmit="return confirm('Cancel this coil on the way? Orders reserved on it go back to short.')">
+            <button class="btn small">Cancel</button></form></td>` : ''}</tr>`)}</tbody>
+    </table>` : html`<p class="muted">Nothing on the way. Add coil you've ordered so orders can reserve it.</p>`}
+    ${can('inventory') ? html`<details class="card">
+      <summary><strong>Add coil on the way</strong></summary>
+      <form method="post" action="/coils/incoming" class="form-grid" style="margin-top:.8rem">
+        <label class="span2">Color *<select name="color_id" required>${colorOpts}</select></label>
+        <label>Gauge *<select name="gauge_id" required>${gauges.map((g) => html`<option value="${g.gauge_id}" ${g.gauge === 26 ? 'selected' : ''}>${g.gauge} ga</option>`)}</select></label>
+        <label>Width (in) *<input name="width_in" type="number" step="0.001" min="1" required></label>
+        <label>Linear feet *<input name="lf" type="number" step="0.1" min="1" required></label>
+        <label>Expected<input name="expected_on" type="date"></label>
+        <label>Supplier PO #<input name="supplier_po"></label>
+        <label>Base metal (optional)<input name="substrate" list="substrates"></label>
+        <label class="span2">Note<input name="note"></label>
+        <div class="span2 actions"><button class="btn primary">Add</button></div>
+      </form></details>` : ''}
+    ${SUBSTRATES}`;
+}
+
+function wasteCard(rows) {
+  return html`<details class="card" id="waste">
+    <summary><strong>Waste allowance</strong> <span class="muted small">${rows.map((r) => `${CATEGORY_LABEL[r.category] || r.category} ${num(r.pct, 1)}%`).join(' · ')}</span></summary>
+    <p class="muted small">Extra footage each order reserves on top of what its pieces take, for setup and offcuts.</p>
+    ${can('inventory') ? html`<form method="post" action="/coils/waste" class="form-row">
+      ${rows.map((r) => html`<label>${CATEGORY_LABEL[r.category] || r.category} (%)<input name="pct_${r.category}" type="number" step="0.5" min="0" max="50" value="${num(r.pct, 1)}" style="width:5rem"></label>`)}
+      <button class="btn">Save</button></form>` : ''}
+  </details>`;
+}
+
+async function reservedFor(coilId) {
+  const { rows } = await query(`
+    SELECT r.*, o.order_number, o.need_by, oi.line_no, p.name AS product_name
+    FROM coil_reservations r JOIN orders o USING (order_id)
+    LEFT JOIN order_items oi USING (order_item_id) LEFT JOIN products p ON p.product_id = oi.product_id
+    WHERE r.coil_id = $1 AND r.status = 'active' ORDER BY o.need_by NULLS LAST, r.reservation_id`, [coilId]);
+  if (!rows.length) return '';
+  return html`<h2>Reserved for</h2>
+    <table class="list"><thead><tr><th>Order</th><th>Need by</th><th>Line</th><th class="num">Reserved</th><th>How</th></tr></thead>
+    <tbody>${rows.map((r) => html`<tr><td><a href="/orders/${r.order_id}#coil-reserved">${r.order_number}</a></td><td>${date(r.need_by)}</td>
+      <td>${r.line_no ? `${r.line_no}. ${r.product_name}` : ''}</td><td class="num">${lf(r.lf - r.consumed_lf)}</td>
+      <td>${r.source === 'manual' ? html`By hand (${r.created_by}): ${r.reason}` : 'By the CRM'}</td></tr>`)}</tbody></table>`;
+}
+
+const resMsg = (err) => (err instanceof Reservations.ReservationError || err.code === 'P0001' ? err.message
+  : err.code === '23505' ? 'That coil tag is already in the system.' : null);
+
+router.post('/coils/incoming', need('inventory'), async (req, res) => {
+  const b = req.body;
+  if (!Number(b.color_id) || !Number(b.gauge_id) || !(Number(b.width_in) > 0) || !(Number(b.lf) > 0)) {
+    return back(res, '/coils#incoming', 'Color, gauge, width and linear feet are required.');
+  }
+  await tx((db) => Reservations.addIncoming(db, {
+    color_id: Number(b.color_id), gauge_id: Number(b.gauge_id), width_in: Number(b.width_in), lf: Number(b.lf),
+    expected_on: b.expected_on || null, supplier_po: (b.supplier_po || '').trim() || null,
+    substrate: (b.substrate || '').trim() || null, note: (b.note || '').trim() || null,
+  }, userName()));
+  res.redirect('/coils#incoming');
+});
+
+router.post('/coils/incoming/:id(\\d+)/receive', need('inventory'), async (req, res) => {
+  try {
+    const coilId = await tx((db) => Reservations.receiveIncoming(db, Number(req.params.id),
+      { tag: req.body.coil_tag, lf: Number(req.body.lf) || null, who: userName() }));
+    res.redirect(`/coils/${coilId}`);
+  } catch (err) {
+    const msg = resMsg(err);
+    if (!msg) throw err;
+    back(res, '/coils#incoming', msg);
+  }
+});
+
+router.post('/coils/incoming/:id(\\d+)/cancel', need('inventory'), async (req, res) => {
+  try {
+    await tx((db) => Reservations.cancelIncoming(db, Number(req.params.id), userName(), (req.body.reason || '').trim()));
+    res.redirect('/coils#incoming');
+  } catch (err) {
+    const msg = resMsg(err);
+    if (!msg) throw err;
+    back(res, '/coils#incoming', msg);
+  }
+});
+
+router.post('/coils/waste', need('inventory'), async (req, res) => {
+  const who = userName();
+  await tx(async (db) => {
+    const { rows } = await db.query('SELECT category, pct FROM coil_waste_allowances FOR UPDATE');
+    let changed = false;
+    for (const r of rows) {
+      const v = Number(req.body[`pct_${r.category}`]);
+      if (!(v >= 0 && v <= 50) || Math.abs(v - Number(r.pct)) < 0.001) continue;
+      await db.query('UPDATE coil_waste_allowances SET pct = $2, updated_by = $3, updated_at = now() WHERE category = $1', [r.category, v, who]);
+      await db.query(`INSERT INTO coil_reservation_events (action, reason, performed_by) VALUES ('waste_setting', $1, $2)`,
+        [`${CATEGORY_LABEL[r.category] || r.category}: ${num(r.pct, 1)}% to ${num(v, 1)}%`, who]);
+      changed = true;
+    }
+    // Orders in production reserve the new amount.
+    if (changed) {
+      const { rows: os } = await db.query("SELECT order_id FROM orders WHERE status IN ('confirmed', 'in_production') ORDER BY order_id");
+      for (const o of os) await Reservations.sync(db, o.order_id, who, 'Waste allowance changed');
+    }
+  });
+  res.redirect('/coils#waste');
+});
+
 router.get('/coils', async (req, res) => {
   const all = req.query.show === 'all';
   const { rows: coils } = await query(`
-    SELECT * FROM v_coils ${all ? '' : `WHERE ${ON_HAND}`}
+    SELECT c.*, a.reserved_lf, a.available_lf FROM v_coils c LEFT JOIN v_coil_availability a USING (coil_id)
+    ${all ? '' : `WHERE ${ON_HAND}`}
     ORDER BY ${all ? 'received_on DESC, coil_id DESC' : 'color_label, gauge, width_in, received_on'}`);
+  // On hand, reserved, available and on the way, by color, gauge and width (Tyler 2026-12-22).
   const { rows: summary } = await query(`
-    SELECT color_label, gauge, width_in, count(*) AS coils, sum(current_lf) AS lf
-    FROM v_coils WHERE ${ON_HAND}
-    GROUP BY color_label, gauge, width_in ORDER BY color_label, gauge, width_in`);
+    WITH here AS (
+      SELECT c.color_id, c.color_label, c.gauge_id, c.gauge, c.width_in, count(*) AS coils, sum(c.current_lf) AS lf,
+             sum(a.reserved_lf) AS reserved, sum(a.available_lf) AS available
+      FROM v_coils c JOIN v_coil_availability a USING (coil_id) GROUP BY 1, 2, 3, 4, 5),
+    coming AS (
+      SELECT i.color_id, col.label AS color_label, i.gauge_id, g.gauge, i.width_in, sum(i.lf) AS lf, sum(a.reserved_lf) AS reserved,
+             min(i.expected_on) AS first_due
+      FROM coil_incoming i JOIN v_incoming_availability a USING (incoming_id) JOIN v_colors col ON col.color_id = i.color_id
+      JOIN gauges g ON g.gauge_id = i.gauge_id GROUP BY 1, 2, 3, 4, 5)
+    SELECT COALESCE(h.color_label, w.color_label) AS color_label, COALESCE(h.gauge, w.gauge) AS gauge,
+           COALESCE(h.width_in, w.width_in) AS width_in, COALESCE(h.coils, 0) AS coils, COALESCE(h.lf, 0) AS lf,
+           COALESCE(h.reserved, 0) AS reserved, COALESCE(h.available, 0) AS available,
+           w.lf AS coming_lf, w.reserved AS coming_reserved, w.first_due
+    FROM here h FULL JOIN coming w ON w.color_id = h.color_id AND w.gauge_id = h.gauge_id AND w.width_in = h.width_in
+    ORDER BY 1, 2, 3`);
   const { rows: gauges } = await query('SELECT gauge_id, gauge FROM gauges ORDER BY gauge');
+  const { rows: incoming } = await query(`
+    SELECT i.*, col.label AS color_label, g.gauge, a.reserved_lf, a.available_lf,
+           (SELECT string_agg(DISTINCT o.order_number, ', ') FROM coil_reservations r JOIN orders o USING (order_id)
+             WHERE r.incoming_id = i.incoming_id AND r.status = 'active') AS for_orders
+    FROM coil_incoming i JOIN v_incoming_availability a USING (incoming_id) JOIN v_colors col ON col.color_id = i.color_id
+    JOIN gauges g ON g.gauge_id = i.gauge_id ORDER BY i.expected_on NULLS LAST, i.incoming_id`);
+  const { rows: shortages } = await query(`
+    SELECT n.*, o.order_number, o.need_by, oi.line_no, p.name AS product_name, col.label AS color_label, g.gauge
+    FROM coil_line_needs n JOIN orders o USING (order_id) JOIN order_items oi USING (order_item_id) JOIN products p USING (product_id)
+    LEFT JOIN v_colors col ON col.color_id = n.color_id LEFT JOIN gauges g ON g.gauge_id = n.gauge_id
+    WHERE n.status = 'short' AND o.status IN ('confirmed', 'in_production')
+    ORDER BY o.need_by NULLS LAST, o.order_id, oi.line_no`);
+  const { rows: waste } = await query(`SELECT category, pct FROM coil_waste_allowances ORDER BY array_position(
+    ARRAY['panel','trim','custom_trim','downspout','flat_sheet'], category), category`);
   res.send(layout({
     title: 'Coils', active: '/coils',
     body: html`
@@ -70,6 +230,7 @@ router.get('/coils', async (req, res) => {
         <label>Received on<input name="received_on" type="date"></label>
         <label>Supplier PO #<input name="supplier_po"></label>
         <label>Heat / lot #<input name="heat_number"></label>
+        <label>Base metal (optional)<input name="substrate" list="substrates" placeholder="Galvalume"></label>
         <label class="span2">Notes<input name="notes"></label>
         <div class="span2 actions"><button class="btn primary">Add coil</button></div>
       </form>
@@ -77,13 +238,19 @@ router.get('/coils', async (req, res) => {
 
     ${summary.length ? html`
     <h2>On hand by color</h2>
+    <p class="muted small">Reserved = footage promised to orders and not cut yet. Available = on hand less reserved.</p>
     <table class="list">
       <thead><tr><th>Color</th><th>Gauge</th><th class="num">Width</th><th class="num">Coils</th>
-        <th class="num">Linear feet</th></tr></thead>
+        <th class="num">On hand</th><th class="num">Reserved</th><th class="num">Available</th><th class="num">On the way</th></tr></thead>
       <tbody>${summary.map((s) => html`<tr><td>${s.color_label}</td><td>${s.gauge}</td>
         <td class="num">${num(s.width_in, 3)}"</td><td class="num">${s.coils}</td>
-        <td class="num">${lf(s.lf)}</td></tr>`)}</tbody>
+        <td class="num">${lf(s.lf)}</td><td class="num">${Number(s.reserved) ? lf(s.reserved) : ''}</td>
+        <td class="num"><strong>${lf(s.available)}</strong></td>
+        <td class="num">${s.coming_lf ? html`${lf(s.coming_lf)}${s.first_due ? html` <span class="muted small">due ${date(s.first_due)}</span>` : ''}` : ''}</td></tr>`)}</tbody>
     </table>` : ''}
+    ${shortageTable(shortages)}
+    ${incomingSection(incoming, gauges, await colorOptions())}
+    ${wasteCard(waste)}
 
     <div class="page-head" style="margin-top:1.6rem">
       <h2 style="margin:0">${all ? 'All coils' : 'Coils on hand'}</h2>
@@ -91,13 +258,15 @@ router.get('/coils', async (req, res) => {
     </div>
     <table class="list">
       <thead><tr><th>Tag</th><th>Color</th><th>Gauge</th><th class="num">Width</th>
-        <th class="num">Feet left</th><th>Received</th><th>Status</th></tr></thead>
+        <th class="num">Feet left</th><th class="num">Reserved</th><th class="num">Available</th><th>Received</th><th>Status</th></tr></thead>
       <tbody>${coils.length ? coils.map((c) => html`
-        <tr><td><a href="/coils/${c.coil_id}">${c.coil_tag}</a></td><td>${c.color_label}</td><td>${c.gauge}</td>
+        <tr><td><a href="/coils/${c.coil_id}">${c.coil_tag}</a></td><td>${c.color_label}${c.substrate ? html` <span class="muted small">${c.substrate}</span>` : ''}</td><td>${c.gauge}</td>
         <td class="num">${num(c.width_in, 3)}"</td>
         <td class="num">${lf(c.current_lf)} <span class="muted small">of ${num(c.initial_lf, 0)}</span></td>
+        <td class="num">${Number(c.reserved_lf) ? lf(c.reserved_lf) : ''}</td>
+        <td class="num">${c.available_lf === null || c.available_lf === undefined ? '' : lf(c.available_lf)}</td>
         <td>${date(c.received_on)}</td><td>${COIL_STATUS[c.status]}</td></tr>`)
-      : html`<tr><td colspan="7" class="empty">No coils yet.</td></tr>`}</tbody>
+      : html`<tr><td colspan="9" class="empty">No coils yet.</td></tr>`}</tbody>
     </table>`,
   }));
 });
@@ -112,14 +281,19 @@ router.post('/coils', need('inventory'), async (req, res) => {
   }
   const optional = (v) => (v === '' || v === undefined ? null : Number(v));
   try {
-    const { rows: [c] } = await query(`
-      INSERT INTO coils (coil_tag, color_id, gauge_id, width_in, initial_lf, current_lf,
-                         cost_per_lf, initial_weight_lb, received_on, supplier_po, heat_number, notes)
-      VALUES ($1, $2, $3, $4, $5, $5, $6, $11, COALESCE($7::date, current_date), $8, $9, $10)
-      RETURNING coil_id`,
-    [tag, Number(b.color_id), Number(b.gauge_id), width, feet, optional(b.cost_per_lf),
-      b.received_on || null, (b.supplier_po || '').trim() || null, (b.heat_number || '').trim() || null,
-      (b.notes || '').trim() || null, optional(b.initial_weight_lb)]);
+    const c = await tx(async (db) => {
+      const { rows: [row] } = await db.query(`
+        INSERT INTO coils (coil_tag, color_id, gauge_id, width_in, initial_lf, current_lf,
+                           cost_per_lf, initial_weight_lb, received_on, supplier_po, heat_number, notes, substrate)
+        VALUES ($1, $2, $3, $4, $5, $5, $6, $11, COALESCE($7::date, current_date), $8, $9, $10, $12)
+        RETURNING coil_id`,
+      [tag, Number(b.color_id), Number(b.gauge_id), width, feet, optional(b.cost_per_lf),
+        b.received_on || null, (b.supplier_po || '').trim() || null, (b.heat_number || '').trim() || null,
+        (b.notes || '').trim() || null, optional(b.initial_weight_lb), (b.substrate || '').trim() || null]);
+      // Orders short on this color reserve from it (Tyler 2026-12-22).
+      await Reservations.fillShortages(db, Number(b.color_id), userName(), `Coil ${tag} received`);
+      return row;
+    });
     res.redirect(`/coils/${c.coil_id}`);
   } catch (err) {
     back(res, '/coils', err.code === '23505' ? `Coil tag ${tag} is already in the system.` : err.message);
@@ -129,6 +303,7 @@ router.post('/coils', need('inventory'), async (req, res) => {
 router.get('/coils/:id(\\d+)', async (req, res) => {
   const { rows: [c] } = await query('SELECT * FROM v_coils WHERE coil_id = $1', [req.params.id]);
   if (!c) return res.status(404).send('Coil not found');
+  c.avail = (await query('SELECT * FROM v_coil_availability WHERE coil_id = $1', [c.coil_id])).rows[0];
   const { rows: history } = await query(`
     SELECT t.*, r.pieces, fn_format_length(r.length_in) AS length_display,
            o.order_id, o.order_number, oi.line_no, p.name AS product_name,
@@ -158,8 +333,9 @@ router.get('/coils/:id(\\d+)', async (req, res) => {
     <div class="card"><dl class="details">
       <dt>Color</dt><dd>${c.color_label}</dd>
       <dt>Supplier</dt><dd>${c.supplier_name}</dd>
-      <dt>Gauge / width</dt><dd>${c.gauge} ga, ${num(c.width_in, 3)}" wide</dd>
+      <dt>Gauge / width</dt><dd>${c.gauge} ga, ${num(c.width_in, 3)}" wide${c.substrate ? `, ${c.substrate}` : ''}</dd>
       <dt>Feet left</dt><dd><strong>${lf(c.current_lf)}</strong> of ${lf(c.initial_lf)}</dd>
+      ${c.avail ? html`<dt>Reserved</dt><dd>${lf(c.avail.reserved_lf)} · <strong>${lf(c.avail.available_lf)} available</strong></dd>` : ''}
       ${c.initial_weight_lb ? html`<dt>Weight on tag</dt><dd>${num(c.initial_weight_lb, 1)} lb</dd>` : ''}
       ${c.cost_per_lf && can('prices') ? html`<dt>Cost</dt><dd>${money(c.cost_per_lf)}/LF · ${money(c.current_lf * c.cost_per_lf)} left</dd>` : ''}
       <dt>Received</dt><dd>${date(c.received_on)}${c.supplier_po ? ` · PO ${c.supplier_po}` : ''}${c.heat_number ? ` · heat ${c.heat_number}` : ''}</dd>
@@ -179,6 +355,7 @@ router.get('/coils/:id(\\d+)', async (req, res) => {
         <button class="btn">Close coil</button>
       </form>
     </div>` : ''}
+    ${await reservedFor(c.coil_id)}
     <h2>History</h2>
     <table class="list">
       <thead><tr><th>Date</th><th>What</th><th>By</th><th class="num">Feet</th></tr></thead>
@@ -198,13 +375,15 @@ router.post('/coils/:id(\\d+)/correct', need('inventory'), async (req, res) => {
   if (!(actual >= 0)) return back(res, `/coils/${id}`, 'Enter the feet left on the coil.');
   try {
     await tx(async (db) => {
-      const { rows: [c] } = await db.query('SELECT current_lf, initial_lf FROM coils WHERE coil_id = $1 FOR UPDATE', [id]);
+      const { rows: [c] } = await db.query('SELECT current_lf, initial_lf, color_id FROM coils WHERE coil_id = $1 FOR UPDATE', [id]);
       if (actual > c.initial_lf) throw new Error('That is more footage than the coil came with.');
       const delta = Math.round((actual - c.current_lf) * 10) / 10;
       if (delta !== 0) {
         await db.query(`INSERT INTO coil_transactions (coil_id, txn_type, lf_delta, note)
                         VALUES ($1, 'reweigh_adjust', $2, $3)`, [id, delta, `Measured ${actual} LF left`]);
       }
+      await Reservations.rebalance(db, { coilId: id }, userName(), `Coil measured at ${actual} LF`);
+      if (delta > 0) await Reservations.fillShortages(db, c.color_id, userName(), 'Coil measured');
     });
     res.redirect(`/coils/${id}`);
   } catch (err) {
@@ -225,6 +404,7 @@ router.post('/coils/:id(\\d+)/close', need('inventory'), async (req, res) => {
     }
     await db.query('UPDATE coils SET status = $2 WHERE coil_id = $1',
       [id, returned ? 'returned' : 'depleted']);
+    await Reservations.rebalance(db, { coilId: id }, userName(), returned ? 'Coil returned to supplier' : 'Coil closed out');
   });
   res.redirect(`/coils/${id}`);
 });
@@ -342,7 +522,13 @@ router.post('/stock/:id(\\d+)/remove', need('inventory'), async (req, res) => {
 router.post('/runs/:id(\\d+)/undo', need('production'), async (req, res) => {
   const backTo = typeof req.body.back === 'string' && req.body.back.startsWith('/') ? req.body.back : '/coils';
   try {
-    await tx((db) => undoRun(db, Number(req.params.id)));
+    await tx(async (db) => {
+      const run = await undoRun(db, Number(req.params.id));
+      // The line's reservation comes back (database trigger); the order squares up what it holds.
+      const { rows: [l] } = run && run.order_item_id
+        ? await db.query('SELECT order_id FROM order_items WHERE order_item_id = $1', [run.order_item_id]) : { rows: [] };
+      if (l) await Reservations.sync(db, l.order_id, userName(), 'Run undone');
+    });
     res.redirect(backTo);
   } catch (err) {
     const msg = runError(err);

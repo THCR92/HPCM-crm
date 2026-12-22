@@ -314,6 +314,8 @@ async function approve(orderId, coId, who) {
     // A correction with only drawings: the correction record is done too.
     await db.query(`UPDATE order_corrections SET saved_at = now(), total_after = $2
       WHERE order_id = $1 AND saved_at IS NULL`, [orderId, after.totals.grand_total]);
+    // Coil follows the approved revision: changed lines let go and reserve again (Tyler 2026-12-22).
+    await require('./reservations').sync(db, orderId, who, `CO-${co.co_no} approved`);
     return rev;
   };
   if (co.proposed) {

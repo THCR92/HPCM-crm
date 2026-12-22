@@ -3209,3 +3209,148 @@ test('change orders: Rev 1 when ordered; changes wait for the shop, the customer
   await form(`/orders/${old}/status`, { status: 'cancelled' });
   assert.strictEqual((await query('SELECT status FROM change_orders WHERE change_order_id = $1', [out.change_order_id])).rows[0].status, 'withdrawn');
 });
+
+// ---------------------------------------------------------------------------
+// Coil reservations (Tyler 2026-12-22)
+// ---------------------------------------------------------------------------
+test('coil reservations: orders at once, coil on the way, partial runs, undo, change orders, cancel, by hand', async () => {
+  const form = (path, body) => fetch(base + path, { method: 'POST', body: new URLSearchParams(body), redirect: 'manual' });
+  const one = async (sql, params) => (await query(sql, params)).rows[0];
+  const n = (v) => Number(v);
+  const { rows: [col] } = await query(`INSERT INTO colors (name, finish) VALUES ('Res Test ' || gen_random_uuid(), 'smooth') RETURNING color_id`);
+  const { gauge_id: g26 } = await one('SELECT gauge_id FROM gauges WHERE gauge = 26');
+  await query('INSERT INTO color_gauges (color_id, gauge_id) SELECT $1, gauge_id FROM gauges ON CONFLICT DO NOTHING', [col.color_id]).catch(() => {});
+  const pbr = await productId('PNL-PBR-26');
+  const { coil_width_in: width } = await one('SELECT pp.coil_width_in FROM products p JOIN panel_profiles pp USING (profile_id) WHERE p.product_id = $1', [pbr]);
+  const tag = Math.random().toString(36).slice(2, 8);
+  const coil = async (t, lf) => (await one(`INSERT INTO coils (coil_tag, color_id, gauge_id, width_in, initial_lf, current_lf)
+    VALUES ($1, $2, $3, $4, $5, $5) RETURNING coil_id`, [`${t}-${tag}`, col.color_id, g26, width, lf])).coil_id;
+  const coilA = await coil('RA', 300);
+  const coilB = await coil('RB', 200);
+  const avail = async (id) => n((await one('SELECT available_lf FROM v_coil_availability WHERE coil_id = $1', [id])).available_lf);
+  const reservedOn = async (id) => n((await one('SELECT reserved_lf FROM v_coil_availability WHERE coil_id = $1', [id])).reserved_lf);
+
+  // Two quotes, each 10 x 25' PBR = 250 LF + 2% waste = 255 LF.
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Res ' || gen_random_uuid()) RETURNING customer_id");
+  const quote = async () => {
+    const out = await (await post('/orders', { customer_id: c.customer_id, job_name: 'Res', need_by: '2027-01-15',
+      sections: [{ area: 'wall', items: [{ product_id: pbr, color_id: col.color_id, pieces: 10, length_in: 300, unit_price: 5 }] }] })).json();
+    assert.ok(out.ok, out.error);
+    return Number(out.redirect.split('/').pop());
+  };
+  const o1 = await quote();
+  const o2 = await quote();
+  const line = async (id) => one('SELECT * FROM coil_line_needs WHERE order_id = $1', [id]);
+
+  // Both ordered at the same moment: 500 LF on hand covers 255, the other gets 245 and is 10 short.
+  await Promise.all([o1, o2].map((id) => form(`/orders/${id}/status`, { status: 'confirmed', need_by: '2027-01-15' })));
+  const [l1, l2] = [await line(o1), await line(o2)];
+  assert.strictEqual(n(l1.need_lf), 255);
+  assert.strictEqual(n(l1.short_lf) + n(l2.short_lf), 10);
+  assert.ok(await reservedOn(coilA) <= 300 && await reservedOn(coilB) <= 200);
+  assert.strictEqual(await reservedOn(coilA) + await reservedOn(coilB), 500);
+  const [full, short] = n(l1.short_lf) ? [o2, o1] : [o1, o2];
+  assert.strictEqual((await one('SELECT material_status FROM orders WHERE order_id = $1', [full])).material_status, 'covered');
+  assert.strictEqual((await one('SELECT material_status FROM orders WHERE order_id = $1', [short])).material_status, 'short');
+  // The one that fits on a single coil takes the coil with the least to spare (A), and keeps it whole.
+  const fullRes = (await query("SELECT * FROM coil_reservations WHERE order_id = $1 AND status = 'active'", [full])).rows;
+  assert.deepStrictEqual(fullRes.map((r) => [r.coil_id, n(r.lf)]), [[coilA, 255]]);
+  // The database refuses more than a coil has free.
+  await assert.rejects(query(`INSERT INTO coil_reservations (order_id, coil_id, lf, source) VALUES ($1, $2, 1, 'manual')`, [full, coilA]), /only 0 LF free/);
+
+  // Coil on the way: the short order reserves its 10 LF there.
+  let res = await form('/coils/incoming', { color_id: col.color_id, gauge_id: g26, width_in: width, lf: 100, expected_on: '2027-01-05' });
+  assert.strictEqual(res.status, 302);
+  assert.strictEqual((await line(short)).status, 'incoming');
+  assert.strictEqual(n((await line(short)).incoming_lf), 10);
+
+  // Partial production: 4 of 10 panels (100 LF) cut from coil A. The coil loses 100 LF and the
+  // reservation 100 LF, so what's available doesn't drop twice.
+  const { order_item_id: item } = await one('SELECT order_item_id FROM order_items WHERE order_id = $1', [full]);
+  const availBefore = await avail(coilA);
+  res = await form(`/orders/${full}/runs`, { order_item_id: item, coil_id: coilA, pieces: 4, ft: 25, inch: '' });
+  assert.ok(!/error=/.test(res.headers.get('location')), decodeURIComponent(res.headers.get('location')));
+  assert.strictEqual(n((await one('SELECT current_lf FROM coils WHERE coil_id = $1', [coilA])).current_lf), 200);
+  assert.strictEqual(await avail(coilA), availBefore);
+  assert.strictEqual(n((await line(full)).cut_lf), 100);
+  assert.strictEqual(n((await line(full)).reserved_lf), 155);
+
+  // Undo the run: footage and reservation both come back.
+  const { production_run_id: run } = await one('SELECT production_run_id FROM production_runs WHERE order_item_id = $1', [item]);
+  res = await form(`/runs/${run}/undo`, { back: `/orders/${full}` });
+  assert.strictEqual(n((await one('SELECT current_lf FROM coils WHERE coil_id = $1', [coilA])).current_lf), 300);
+  assert.strictEqual(await avail(coilA), availBefore);
+  assert.strictEqual(n((await line(full)).reserved_lf), 255);
+  assert.strictEqual(n((await line(full)).cut_lf), 0);
+
+  // An approved change order to 6 panels lets go of what's no longer needed: 6 x 25' + 2% = 153.
+  const ch = await changeOrder(full, { customer_id: c.customer_id, job_name: 'Res', need_by: '2027-01-15',
+    sections: [{ area: 'wall', items: [{ order_item_id: item, product_id: pbr, color_id: col.color_id, pieces: 6, length_in: 300, unit_price: 5 }] }] }, 'Fewer panels');
+  assert.ok(ch.approved, JSON.stringify(ch));
+  assert.strictEqual(n((await line(full)).reserved_lf), 153);
+  // The freed footage goes to the short order the next time it's looked at.
+  await form(`/orders/${short}/material/refigure`, {});
+  assert.strictEqual((await line(short)).status, 'covered');
+
+  // By hand: letting go needs a reason, is logged, and the line stops reserving.
+  const { reservation_id: rid } = await one("SELECT reservation_id FROM coil_reservations WHERE order_id = $1 AND status = 'active' LIMIT 1", [full]);
+  res = await form(`/orders/${full}/material/release/${rid}`, { reason: '' });
+  assert.match(decodeURIComponent(res.headers.get('location')), /Give a reason/);
+  res = await form(`/orders/${full}/material/release/${rid}`, { reason: 'Using a drop' });
+  assert.strictEqual((await line(full)).status, 'hold_off');
+  assert.ok((await one("SELECT 1 AS x FROM coil_reservation_events WHERE order_id = $1 AND action = 'release' AND reason LIKE '%Using a drop%' AND performed_by IS NOT NULL", [full])).x);
+  res = await form(`/orders/${full}/material/reserve`, { order_item_id: item, source: `c:${coilA}`, lf: '', reason: 'Partial coil on the machine' });
+  assert.ok(!/material_error/.test(res.headers.get('location')), decodeURIComponent(res.headers.get('location')));
+  assert.strictEqual(n((await line(full)).reserved_lf), 153);
+  assert.ok((await query("SELECT 1 FROM coil_reservations WHERE order_id = $1 AND status = 'active' AND source = 'manual' AND coil_id = $2", [full, coilA])).rows.length);
+
+  // Cancelled: everything it held is let go.
+  const before = (await reservedOn(coilA)) + (await reservedOn(coilB));
+  const heldShort = n((await one("SELECT COALESCE(sum(lf - consumed_lf), 0) AS s FROM coil_reservations WHERE order_id = $1 AND status = 'active' AND coil_id IS NOT NULL", [short])).s);
+  await form(`/orders/${short}/status`, { status: 'cancelled' });
+  assert.strictEqual(n((await one("SELECT count(*) AS k FROM coil_reservations WHERE order_id = $1 AND status = 'active'", [short])).k), 0);
+  assert.strictEqual((await one('SELECT material_status FROM orders WHERE order_id = $1', [short])).material_status, null);
+  assert.strictEqual((await reservedOn(coilA)) + (await reservedOn(coilB)), before - heldShort);
+
+  // Pages show it.
+  for (const p of [`/orders/${full}`, '/coils', `/coils/${coilA}`]) {
+    const r = await fetch(base + p);
+    assert.strictEqual(r.status, 200, p);
+    assert.match(await r.text(), /Coil reserved|Reserved/, p);
+  }
+});
+
+test('coil reservations: a run that cuts into coil promised to another order asks first, then that order reserves elsewhere', async () => {
+  const form = (path, body) => fetch(base + path, { method: 'POST', body: new URLSearchParams(body), redirect: 'manual' });
+  const one = async (sql, params) => (await query(sql, params)).rows[0];
+  const { rows: [col] } = await query(`INSERT INTO colors (name, finish) VALUES ('Res2 ' || gen_random_uuid(), 'smooth') RETURNING color_id`);
+  const { gauge_id: g26 } = await one('SELECT gauge_id FROM gauges WHERE gauge = 26');
+  const pbr = await productId('PNL-PBR-26');
+  const { coil_width_in: width } = await one('SELECT pp.coil_width_in FROM products p JOIN panel_profiles pp USING (profile_id) WHERE p.product_id = $1', [pbr]);
+  const tag = Math.random().toString(36).slice(2, 8);
+  const coil = async (t, lf) => (await one(`INSERT INTO coils (coil_tag, color_id, gauge_id, width_in, initial_lf, current_lf)
+    VALUES ($1, $2, $3, $4, $5, $5) RETURNING coil_id`, [`${t}-${tag}`, col.color_id, g26, width, lf])).coil_id;
+  const small = await coil('S', 120);
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Res2 ' || gen_random_uuid()) RETURNING customer_id");
+  const order = async (pieces) => {
+    const out = await (await post('/orders', { customer_id: c.customer_id, job_name: 'Res2', need_by: '2027-01-15',
+      sections: [{ area: 'wall', items: [{ product_id: pbr, color_id: col.color_id, pieces, length_in: 120, unit_price: 5 }] }] })).json();
+    const id = Number(out.redirect.split('/').pop());
+    await form(`/orders/${id}/status`, { status: 'confirmed', need_by: '2027-01-15' });
+    return id;
+  };
+  const a = await order(10); // 100 LF + 2% = 102, all on the 120 LF coil
+  const b = await order(5);  // 51 LF: only 18 free
+  const { order_item_id: itemB } = await one('SELECT order_item_id FROM order_items WHERE order_id = $1', [b]);
+  let res = await form(`/orders/${b}/runs`, { order_item_id: itemB, coil_id: small, pieces: 5, ft: 10, inch: '' });
+  assert.match(decodeURIComponent(res.headers.get('location')), /reserved for/);
+  res = await form(`/orders/${b}/runs`, { order_item_id: itemB, coil_id: small, pieces: 5, ft: 10, inch: '', use_reserved: '1' });
+  assert.ok(!/error=/.test(res.headers.get('location')), decodeURIComponent(res.headers.get('location')));
+  // 70 LF left on the coil: order A now holds 70 and is 32 short; nothing over-promised.
+  const avail = await one('SELECT * FROM v_coil_availability WHERE coil_id = $1', [small]);
+  assert.strictEqual(Number(avail.on_hand_lf), 70);
+  assert.ok(Number(avail.available_lf) >= 0);
+  const la = await one('SELECT * FROM coil_line_needs WHERE order_id = $1', [a]);
+  assert.strictEqual(la.status, 'short');
+  assert.strictEqual(Number(la.short_lf), 32);
+});

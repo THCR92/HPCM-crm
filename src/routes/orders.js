@@ -8,6 +8,7 @@ const { feetInches } = require('../length');
 const { RUNNABLE, footage, runError } = require('../production');
 const { syncOrderSupplies } = require('../supplies');
 const MaterialOrders = require('../material-orders');
+const Reservations = require('../reservations');
 const TrimPrice = require('../../public/trim-price');
 const CoilNeed = require('../../public/coil-need');
 const qbo = require('../qbo');
@@ -901,6 +902,8 @@ router.post('/:id(\\d+)/status', async (req, res) => {
       await db.query(`UPDATE change_orders SET status = 'withdrawn', closed_by = $2, closed_at = now(), close_note = 'Order cancelled'
         WHERE order_id = $1 AND status = 'open'`, [Number(req.params.id), userName()]);
     }
+    // Coil: reserved when it's ordered, let go when it's cancelled or finished (Tyler 2026-12-22).
+    await Reservations.sync(db, Number(req.params.id), userName(), cur.status === 'quote' && APPROVED.includes(status) ? 'Reserved when ordered' : null);
   });
   // The QuickBooks invoice is made when the order is Ready (Tyler 2026-11-16), and sent again
   // when it's completed so it has any changes and the order reads Invoiced.
@@ -1407,6 +1410,7 @@ router.get('/:id(\\d+)', async (req, res) => {
     return parts.length ? `${num(i.billable_qty)} × ${parts.join(' × ')}` : `${num(i.billable_qty)} ${UNIT_LABEL.each}`;
   };
   const production = await productionSection(o, req);
+  const material = await materialSection(o, req);
   const rentals = await rentalsSection(o, req);
   const docName = o.status === 'quote' ? 'Quote' : 'Order';
 
@@ -1414,7 +1418,7 @@ router.get('/:id(\\d+)', async (req, res) => {
     title: `Order ${o.order_number}`, active: '/orders',
     body: html`
     <div class="page-head no-print">
-      <h1>${docName} ${o.order_number} ${statusBadge(o.status, o.invoice_paid_at)}${o.lost_reason ? html` <span class="muted small">Lost: ${LOST_REASONS[o.lost_reason]}</span>` : ''}</h1>
+      <h1>${docName} ${o.order_number} ${statusBadge(o.status, o.invoice_paid_at)}${MATERIAL_BADGE[o.material_status] && Reservations.ACTIVE.includes(o.status) ? html` <a href="#coil-reserved" class="badge ${MATERIAL_BADGE[o.material_status][1]}">${MATERIAL_BADGE[o.material_status][0]}</a>` : ''}${o.lost_reason ? html` <span class="muted small">Lost: ${LOST_REASONS[o.lost_reason]}</span>` : ''}</h1>
       <div class="actions">
         ${editable && can('quotes') ? html`<a class="btn primary" href="/orders/${o.order_id}/edit">Edit ${docName.toLowerCase()}</a>` : ''}
         ${prices ? html`<a class="btn" href="/orders/${o.order_id}/customer">Customer ${o.status === 'quote' ? 'quote' : 'copy'}</a>` : ''}
@@ -1542,6 +1546,7 @@ router.get('/:id(\\d+)', async (req, res) => {
     ${photosSection(o, await proof.photosRequired())}
     ${drawingsSection(o)}
     ${rentals}
+    ${material}
     ${production}
     ${await historySection(o)}`,
     scripts: ['/production.js', '/attachments.js', '/photos.js', '/vendor/pdfjs/pdf.min.js', '/line-pdfs.js'],
@@ -1945,6 +1950,137 @@ router.post('/:id(\\d+)/rentals/:rid(\\d+)/return', async (req, res) => {
 // ---------------------------------------------------------------------------
 const NO_PRODUCTION = ['quote', 'cancelled'];
 
+// ---------------------------------------------------------------------------
+// Coil reserved for this order (Tyler 2026-12-22): what each cut line needs (with the waste
+// allowance), what's cut, what's reserved on coils here or on the way, and what's short.
+// Reserving by hand and not reserving for a line need a reason and are logged.
+// ---------------------------------------------------------------------------
+const MATERIAL_BADGE = { short: ['Coil short', 'badge-cancelled'], incoming: ['Coil on the way', 'badge-quote'], covered: ['Coil reserved', 'badge-completed'] };
+const LINE_STATUS = {
+  covered: ['Reserved', 'badge-completed'], incoming: ['On the way', 'badge-quote'], short: ['Short', 'badge-cancelled'],
+  done: ['Cut', 'badge-ready'], not_tracked: ['Not tracked', ''], hold_off: ['Not reserved', ''],
+};
+const canReserve = () => can('inventory') || can('production');
+
+async function materialSection(o, req) {
+  if (!Reservations.ACTIVE.includes(o.status) && !req.query.material_error) return '';
+  // Not looked at yet (ordered before reservations started): do it now.
+  if (Reservations.ACTIVE.includes(o.status) && !(await query('SELECT 1 FROM coil_line_needs WHERE order_id = $1 LIMIT 1', [o.order_id])).rows.length
+      && !(await query('SELECT 1 FROM coil_reservation_events WHERE order_id = $1 LIMIT 1', [o.order_id])).rows.length) {
+    const out = await tx((db) => Reservations.sync(db, o.order_id, 'CRM', 'Reserved when coil reservations started'));
+    o.material_status = out && out.status;
+  }
+  const { rows: needs } = await query(`
+    SELECT n.*, oi.line_no, p.name AS product_name, col.label AS color_label, g.gauge
+    FROM coil_line_needs n JOIN order_items oi USING (order_item_id) JOIN products p USING (product_id)
+    LEFT JOIN v_colors col ON col.color_id = n.color_id LEFT JOIN gauges g ON g.gauge_id = n.gauge_id
+    WHERE n.order_id = $1 ORDER BY oi.line_no`, [o.order_id]);
+  if (!needs.length) return '';
+  const { rows: res } = await query(`
+    SELECT r.*, c.coil_tag, i.expected_on
+    FROM coil_reservations r LEFT JOIN coils c USING (coil_id) LEFT JOIN coil_incoming i USING (incoming_id)
+    WHERE r.order_id = $1 AND r.status = 'active' ORDER BY r.reservation_id`, [o.order_id]);
+  const { rows: events } = await query(`SELECT e.*, c.coil_tag FROM coil_reservation_events e LEFT JOIN coils c USING (coil_id)
+    WHERE e.order_id = $1 ORDER BY e.occurred_at DESC, e.event_id DESC LIMIT 40`, [o.order_id]);
+  const edit = canReserve() && Reservations.ACTIVE.includes(o.status);
+  const back = `/orders/${o.order_id}`;
+  const { rows: coils } = edit ? await query(`
+    SELECT c.coil_id, c.coil_tag, c.color_id, c.color_label, c.gauge_id, c.gauge, c.width_in, c.substrate, a.available_lf
+    FROM v_coils c JOIN v_coil_availability a USING (coil_id) WHERE a.available_lf > 0 AND c.color_id = ANY($1)
+    ORDER BY c.color_label, c.gauge, c.coil_tag`, [[...new Set(needs.map((n) => n.color_id).filter(Boolean))]]) : { rows: [] };
+  const { rows: coming } = edit ? await query(`
+    SELECT i.incoming_id, i.color_id, i.gauge_id, i.width_in, i.expected_on, col.label AS color_label, g.gauge, a.available_lf
+    FROM coil_incoming i JOIN v_incoming_availability a USING (incoming_id) JOIN v_colors col ON col.color_id = i.color_id
+    JOIN gauges g ON g.gauge_id = i.gauge_id WHERE a.available_lf > 0 AND i.color_id = ANY($1)`,
+  [[...new Set(needs.map((n) => n.color_id).filter(Boolean))]]) : { rows: [] };
+  const where = (r) => (r.coil_id ? html`<a href="/coils/${r.coil_id}">${r.coil_tag}</a>`
+    : html`on the way${r.expected_on ? `, due ${date(r.expected_on)}` : ''}`);
+  const fitsLine = (n, x) => x.color_id === n.color_id && Number(x.gauge_id) === Number(n.gauge_id) && Math.abs(Number(x.width_in) - Number(n.width_in)) <= 0.0625;
+  const EVENT = {
+    reserve: 'Reserved', manual_reserve: 'Reserved by hand', release: 'Let go', consume: 'Cut', unconsume: 'Run undone, back',
+    move: 'Moved', hold_off: 'Stopped reserving', resume: 'Reserving again',
+  };
+  return html`
+  <section class="no-print" id="coil-reserved">
+    <h2>Coil reserved ${MATERIAL_BADGE[o.material_status] ? html`<span class="badge ${MATERIAL_BADGE[o.material_status][1]}">${MATERIAL_BADGE[o.material_status][0]}</span>` : ''}</h2>
+    ${req.query.material_error ? html`<div class="alert">${req.query.material_error}</div>` : ''}
+    <table class="list">
+      <thead><tr><th>Line</th><th>Coil</th><th class="num">Needs</th><th class="num">Cut</th><th>Reserved</th><th class="num">Short</th><th></th></tr></thead>
+      <tbody>${needs.map((n) => {
+    const mine = res.filter((r) => Number(r.order_item_id) === Number(n.order_item_id));
+    const st = LINE_STATUS[n.status] || [n.status, ''];
+    return html`<tr>
+        <td>${n.line_no}. ${n.product_name}</td>
+        <td>${n.color_id ? html`${n.color_label}, ${n.gauge} ga, ${n.width_in ? `${CoilNeed.inches(n.width_in)}"` : 'width not set'}${n.substrate ? `, ${n.substrate}` : ''}` : html`<span class="muted">no color</span>`}</td>
+        <td class="num">${num(n.need_lf, 1)} LF${Number(n.waste_pct) ? html` <span class="muted small">(${num(n.base_lf, 1)} + ${num(n.waste_pct, 1)}%)</span>` : ''}</td>
+        <td class="num">${Number(n.cut_lf) ? `${num(n.cut_lf, 1)} LF` : ''}</td>
+        <td>${mine.length ? mine.map((r) => html`<div>${num(r.lf - r.consumed_lf, 1)} LF ${where(r)}${r.source === 'manual' ? html` <span class="muted small" title="${r.reason}">by hand</span>` : ''}
+          ${edit ? html`<form method="post" action="${back}/material/release/${r.reservation_id}" class="inline"
+              onsubmit="const w = prompt('Why let go of this coil? The line stops reserving until someone reserves for it again.'); if (!w) return false; this.reason.value = w;">
+              <input type="hidden" name="reason"><button class="btn small">Let go</button></form>` : ''}</div>`) : ''}
+          ${n.hold_off ? html`<span class="muted small">Not reserved: ${n.hold_off_reason} (${n.hold_off_by})</span>` : ''}</td>
+        <td class="num">${Number(n.short_lf) ? html`<strong class="warn-text">${num(n.short_lf, 1)} LF</strong>` : ''} <span class="badge ${st[1]}">${st[0]}</span></td>
+        <td class="num">${edit && n.status !== 'done' && n.status !== 'not_tracked' ? html`<form method="post" action="${back}/material/hold" class="inline"
+            ${n.hold_off ? '' : raw(`onsubmit="const w = prompt('Why not reserve coil for this line? (e.g. cutting it from a drop)'); if (!w) return false; this.reason.value = w;"`)}>
+            <input type="hidden" name="order_item_id" value="${n.order_item_id}"><input type="hidden" name="hold" value="${n.hold_off ? '0' : '1'}"><input type="hidden" name="reason">
+            <button class="btn small">${n.hold_off ? 'Reserve again' : 'Don\'t reserve'}</button></form>` : ''}</td></tr>`;
+  })}</tbody>
+    </table>
+    ${edit ? html`<details class="card"><summary><strong>Reserve by hand</strong> <span class="muted small">pick the coil yourself; a different color, gauge or width is allowed with a reason</span></summary>
+      <form method="post" action="${back}/material/reserve" class="form-grid" style="margin-top:.8rem">
+        <label class="span2">Line *<select name="order_item_id" required><option value="">Pick a line…</option>
+          ${needs.filter((n) => n.status !== 'done' && n.status !== 'not_tracked').map((n) => html`<option value="${n.order_item_id}">${n.line_no}. ${n.product_name} (${num(n.need_lf, 1)} LF${Number(n.short_lf) ? `, ${num(n.short_lf, 1)} short` : ''})</option>`)}</select></label>
+        <label class="span2">Coil *<select name="source" required><option value="">Pick a coil…</option>
+          ${coils.map((c) => html`<option value="c:${c.coil_id}">${c.coil_tag}: ${c.color_label}, ${c.gauge} ga, ${num(c.width_in, 3)}" (${num(c.available_lf, 1)} LF free)${needs.some((n) => fitsLine(n, c)) ? '' : ' - different size'}</option>`)}
+          ${coming.map((i) => html`<option value="i:${i.incoming_id}">On the way: ${i.color_label}, ${i.gauge} ga, ${num(i.width_in, 3)}"${i.expected_on ? `, due ${date(i.expected_on)}` : ''} (${num(i.available_lf, 1)} LF free)</option>`)}
+        </select></label>
+        <label>Feet<input name="lf" type="number" step="0.1" min="0.1" placeholder="what it still needs"></label>
+        <label class="span2">Why *<input name="reason" required placeholder="e.g. use the partial coil on the machine"></label>
+        <div class="span2 actions"><button class="btn primary">Reserve</button>
+          <button class="btn" formaction="${back}/material/refigure" formnovalidate>Let the CRM pick again</button></div>
+      </form></details>` : ''}
+    ${events.length ? html`<details><summary class="muted small">Coil history (${events.length}${events.length === 40 ? '+' : ''})</summary>
+      <table class="list small"><tbody>${events.map((e) => html`<tr><td>${date(e.occurred_at)}</td><td>${EVENT[e.action] || e.action}</td>
+        <td>${e.lf !== null ? `${num(e.lf, 1)} LF` : ''}${e.coil_tag ? ` · ${e.coil_tag}` : e.incoming_id ? ' · on the way' : ''}</td><td>${e.reason || ''}</td><td>${e.performed_by || ''}</td></tr>`)}</tbody></table></details>` : ''}
+  </section>`;
+}
+
+const materialRoute = (fn) => async (req, res) => {
+  const id = Number(req.params.id);
+  try {
+    await tx((db) => fn(db, id, req.body || {}, req));
+    res.redirect(`/orders/${id}#coil-reserved`);
+  } catch (err) {
+    if (!(err instanceof Reservations.ReservationError) && err.code !== 'P0001') throw err;
+    res.redirect(`/orders/${id}?material_error=${encodeURIComponent(err.message)}#coil-reserved`);
+  }
+};
+const materialOrderOk = async (db, id) => {
+  const { rows: [o] } = await db.query('SELECT status::text AS status FROM orders WHERE order_id = $1', [id]);
+  if (!o || !Reservations.ACTIVE.includes(o.status)) throw new Reservations.ReservationError('Coil is only reserved while an order is Ordered or In production.');
+};
+router.post('/:id(\\d+)/material/reserve', need('inventory', 'production'), materialRoute(async (db, id, b) => {
+  await materialOrderOk(db, id);
+  const [kind, ref] = String(b.source || '').split(':');
+  if (!['c', 'i'].includes(kind) || !Number(ref)) throw new Reservations.ReservationError('Pick a coil.');
+  await Reservations.manualReserve(db, {
+    orderId: id, orderItemId: Number(b.order_item_id), coilId: kind === 'c' ? Number(ref) : null, incomingId: kind === 'i' ? Number(ref) : null,
+    lf: Number(b.lf) || null, who: userName(), reason: b.reason,
+  });
+}));
+router.post('/:id(\\d+)/material/release/:rid(\\d+)', need('inventory', 'production'), materialRoute(async (db, id, b, req) => {
+  await materialOrderOk(db, id);
+  await Reservations.manualRelease(db, { orderId: id, reservationId: Number(req.params.rid), who: userName(), reason: b.reason });
+}));
+router.post('/:id(\\d+)/material/hold', need('inventory', 'production'), materialRoute(async (db, id, b) => {
+  await materialOrderOk(db, id);
+  await Reservations.setHoldOff(db, { orderId: id, orderItemId: Number(b.order_item_id), hold: b.hold === '1', who: userName(), reason: b.reason });
+}));
+router.post('/:id(\\d+)/material/refigure', need('inventory', 'production'), materialRoute(async (db, id) => {
+  await materialOrderOk(db, id);
+  await Reservations.sync(db, id, userName(), 'Picked again');
+}));
+
 async function productionSection(o, req) {
   const items = o.sections.flatMap((s) => s.items.map((i) => ({ ...i, area: s.area })))
     .filter((i) => RUNNABLE.includes(i.category));
@@ -2008,6 +2144,7 @@ async function productionSection(o, req) {
       <label>Of that, scrap (LF)<input name="scrap_lf" type="number" step="0.1" min="0" placeholder="0"></label>
       <label>By<input name="operator" value="${userName()}"></label>
       <label class="check run-confirm" hidden><input type="checkbox" name="confirm" value="1"> Use this coil anyway</label>
+      <label class="check span2"><input type="checkbox" name="use_reserved" value="1"> Cut into coil reserved for other orders (they reserve from other coils)</label>
       ${o.held && o.held.size ? html`<label class="check span2"><input type="checkbox" name="held_ok" value="1"> Cut a line on hold anyway (a change to it is waiting)</label>` : ''}
       <div class="span2 actions"><button class="btn primary">Log run</button></div>
       <p class="span2 muted small"><span class="run-across"></span> Coil feet used fills in as pieces × length
@@ -2055,6 +2192,7 @@ router.post('/:id(\\d+)/lines/:line(\\d+)/done', async (req, res) => {
       await db.query('UPDATE order_items SET done_at = NULL, done_by = NULL, done_by_name = NULL WHERE order_item_id = $1 AND order_id = $2',
         [Number(req.params.line), orderId]);
     }
+    await Reservations.sync(db, orderId, name, req.body.done === '1' ? 'Line ticked done' : 'Line un-ticked');
   });
   res.redirect(back);
 });
@@ -2065,7 +2203,7 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
   const back = (msg) => res.redirect(`/orders/${orderId}?error=${encodeURIComponent(msg)}#production`);
   const { rows: [line] } = await query(`
     SELECT oi.*, p.category, p.gauge_id AS product_gauge_id, p.girth_in AS product_girth_in,
-           p.flat_extra_in AS product_flat_extra, o.status, col.label AS color_label
+           p.flat_extra_in AS product_flat_extra, o.status, o.order_number, col.label AS color_label
     FROM order_items oi JOIN products p USING (product_id) JOIN orders o USING (order_id)
     LEFT JOIN v_colors col ON col.color_id = oi.color_id
     WHERE oi.order_item_id = $1 AND oi.order_id = $2`, [Number(b.order_item_id), orderId]);
@@ -2102,17 +2240,35 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
   const girth = lineGirth(line);
   const used = typed > 0 ? typed : footage(pieces, len, { girth, coilWidth: coil.width_in }) + scrap;
   if (scrap > used) return back('Scrap can\'t be more than the coil feet used.');
+  const who = (b.operator || '').trim() || userName();
+  class Promised extends Error {}
   try {
     await tx(async (db) => {
+      await db.query('SELECT 1 FROM orders WHERE order_id = $1 FOR UPDATE', [orderId]);
+      // Footage on this coil promised to other lines (Tyler 2026-12-22): cut into it only when
+      // told to; those orders then reserve from other coils.
+      const { rows: [f] } = await db.query(`SELECT c.current_lf,
+          COALESCE((SELECT sum(r.lf - r.consumed_lf) FROM coil_reservations r WHERE r.coil_id = c.coil_id AND r.status = 'active'
+                    AND r.order_item_id IS DISTINCT FROM $2), 0) AS others,
+          (SELECT string_agg(DISTINCT o.order_number, ', ') FROM coil_reservations r JOIN orders o USING (order_id)
+            WHERE r.coil_id = c.coil_id AND r.status = 'active' AND r.order_item_id IS DISTINCT FROM $2) AS whose
+        FROM coils c WHERE c.coil_id = $1 FOR UPDATE`, [coil.coil_id, line.order_item_id]);
+      const free = Number(f.current_lf) - Number(f.others);
+      if (used > free + 0.05 && Number(f.others) > 0 && b.use_reserved !== '1') {
+        throw new Promised(`Only ${Math.max(0, Math.round(free * 10) / 10)} LF of coil ${coil.coil_tag} is free: ${Math.round(Number(f.others) * 10) / 10} LF is reserved for ${f.whose}. Pick another coil, or tick "Cut into coil reserved for other orders" (they'll reserve from other coils).`);
+      }
       await db.query(`
         INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used, scrap_lf, operator)
         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [coil.coil_id, line.order_item_id, pieces, len, Math.round(used * 10) / 10, scrap,
         (b.operator || '').trim() || null]);
       await db.query(`UPDATE orders SET status = 'in_production' WHERE order_id = $1 AND status = 'confirmed'`, [orderId]);
+      await Reservations.sync(db, orderId, who, 'Run logged');
+      await Reservations.rebalance(db, { coilId: coil.coil_id }, who, `Coil ${coil.coil_tag} cut for ${line.order_number || 'another order'}`);
     });
     res.redirect(`/orders/${orderId}#production`);
   } catch (err) {
+    if (err instanceof Promised) return back(err.message);
     const msg = runError(err);
     if (!msg) throw err;
     back(msg);

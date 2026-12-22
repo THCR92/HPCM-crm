@@ -76,6 +76,8 @@ if (require.main === module) {
   setTimeout(() => require('./refigure').refigureMarked().catch((err) => console.error('Refigure:', err.message)), 5000).unref();
   // Orders from before revisions (Tyler 2026-12-22) get their Rev 1, recorded from how they are now.
   setTimeout(() => require('./revisions').backfillAll().catch((err) => console.error('Revisions:', err.message)), 8000).unref();
+  // Coil reservations for orders already in production (Tyler 2026-12-22).
+  setTimeout(() => require('./reservations').backfillAll().catch((err) => console.error('Reservations:', err.message)), 12000).unref();
 }
 
 module.exports = app;

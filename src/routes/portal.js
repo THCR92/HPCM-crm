@@ -587,7 +587,10 @@ router.post('/portal/orders/:id(\\d+)/place', signedIn, async (req, res) => {
   [l.customer_id, id, needBy, who, po, note]);
   if (!rowCount) return back('This quote changed while you were looking at it. Check it and try again.');
   // Rev 1: the frozen copy of what they ordered (Tyler 2026-12-22).
-  await tx((db) => Revisions.approvalRevision(db, id, who));
+  await tx(async (db) => {
+    await Revisions.approvalRevision(db, id, who);
+    await require('../reservations').sync(db, id, who, 'Reserved when ordered');
+  });
   notices.orderPlaced(id);
   back();
 });
