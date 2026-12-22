@@ -82,6 +82,7 @@ async function loadOrder(id) {
            (SELECT pp.coil_extra_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS coil_extra,
            COALESCE(p.coil_width_in, (SELECT pp.coil_width_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id)) AS coil_width,
            p.standard_length_in AS product_std_length,
+           (SELECT pp.coverage_width_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS coverage,
            -- Coil needed lists the color with its supplier: that's the coil to pull (Tyler 2026-12-22).
            col.name || CASE WHEN col.finish <> 'smooth' THEN ' (' || col.finish_label || ')' ELSE '' END
              || COALESCE(', ' || col.supplier_name, '') AS coil_color,
@@ -1197,7 +1198,9 @@ router.get('/:id(\\d+)', async (req, res) => {
   const coilLine = (i) => ({ category: i.category, pieces: i.pieces, length_in: i.length_in ?? i.per_length_in ?? i.product_std_length, width_in: i.width_in,
     girth: i.product_girth_in, coil_extra: i.coil_extra, coil_width: i.coil_width, gauge: i.gauge, color_id: i.color_id });
   const sectionTotals = (items) => {
-    const sq = items.filter((i) => i.pricing_unit === 'sqft').reduce((a, i) => a + i.billable_qty, 0);
+    // Panels sold by the foot add their covered sq ft too (36" Tuff Rib/PBR/R: 3 sq ft a foot).
+    const sq = items.reduce((a, i) => a + (i.pricing_unit === 'sqft' ? Number(i.billable_qty)
+      : i.pricing_unit === 'lf' && i.category === 'panel' && Number(i.coverage) > 0 ? (Number(i.billable_qty) * Number(i.coverage)) / 12 : 0), 0);
     const lf = items.filter((i) => i.pricing_unit === 'lf').reduce((a, i) => a + i.billable_qty, 0);
     const coil = items.reduce((a, i) => a + ((CoilNeed.lineCoil(coilLine(i)) || {}).lf || 0), 0);
     return [sq ? `${num(sq)} sq ft` : '', lf ? `${num(lf)} LF` : '', coil ? `${num(Math.round(coil * 10) / 10)}' of coil` : '']

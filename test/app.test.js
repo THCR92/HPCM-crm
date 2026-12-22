@@ -534,6 +534,13 @@ test('coil needed: linear feet per section and per color, gauge and coil width (
   // No length typed is a standard 10' piece. 14" flat: 3 across 48", 7 pieces = 3 lengths of 10' = 30 ft.
   assert.match(page, /30&#39; of coil/);
   assert.match(page, /Coil needed/);
+  // Tuff Rib, sold by the foot, shows its covered sq ft too: 5 x 10' = 50 LF = 150 sq ft.
+  const tr = await productId('PNL-TR-26');
+  const res2 = await post('/orders', { customer_id: c.customer_id, sections: [{ area: 'roof', items: [
+    { product_id: tr, color_id: col.color_id, pieces: 5, length_in: 120, unit_price: 3 }] }] });
+  const out2 = await res2.json();
+  assert.ok(out2.ok, out2.error);
+  assert.match(await (await fetch(`${base}${out2.redirect}`)).text(), /150(\.00)? sq ft · 50(\.00)? LF · 50&#39; of coil/);
   assert.ok(page.includes(`${col.name}`) && page.includes(col.supplier.replace(/&/g, '&amp;')));
   assert.match(page, /48&quot;<\/td>\s*<td class="num">30'/);
 });

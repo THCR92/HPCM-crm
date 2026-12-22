@@ -803,6 +803,10 @@
         tr.querySelector('.price').classList.toggle('missing', !!c.unit && row.unit_price === '');
         if (c.unit === 'sqft') sSq += c.qty;
         if (c.unit === 'lf') sLf += c.qty;
+        // Panels sold by the foot also count their covered sq ft: 36" Tuff Rib, PBR and R Panel
+        // cover 3 sq ft a foot (Tyler 2026-12-22).
+        const lp = productById.get(Number(row.product_id));
+        if (c.unit === 'lf' && lp && lp.category === 'panel' && Number(lp.cov) > 0) sSq += (c.qty * Number(lp.cov)) / 12;
         lines += c.amount;
         if (productById.get(Number(row.product_id))?.taxable) taxable += c.amount;
       });
