@@ -3880,3 +3880,126 @@ test('work orders: one per work center from the revision; runs, rejects, holds, 
   const left = (await query(`SELECT status FROM work_orders WHERE order_id = $1 AND status <> 'done'`, [id])).rows;
   assert.ok(left.every((x) => x.status === 'cancelled'));
 });
+
+test('suggested credit limits: QuickBooks history, jobs count as the parent, the reasons, paperwork, use it, lien reminder', async () => {
+  const qbo = require('../src/qbo');
+  const Suggest = require('../src/credit-suggest');
+  Object.assign(process.env, { QBO_CLIENT_ID: 'test-id', QBO_CLIENT_SECRET: 'test-secret' });
+  const realm = `9150${Date.now()}`;
+  const run = Date.now();
+  const day = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+  const form = (path, body, cookie) => fetch(base + path, { method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(cookie ? { cookie } : {}) }, body: new URLSearchParams(body).toString() })
+    .then((r) => (r.status === 403 ? 'forbidden' : decodeURIComponent(r.headers.get('location') || '')));
+  const cust = async (name, qid) => {
+    const id = Number((await form('/customers', { display_name: `${name} ${run}` })).split('/').pop());
+    await query('UPDATE customers SET qbo_customer_id = $2 WHERE customer_id = $1', [id, qid]);
+    return id;
+  };
+  const steady = await cust('Steady Roofing', `QS${run}`);
+  const fresh = await cust('Fresh Roofing', `QF${run}`);
+  // Steady: a year of $4,000 months and three $12,000 ones, each paid 20 days after (due in 15).
+  // One invoice is on a QuickBooks job under them.
+  const inv = [];
+  const pay = [];
+  const ymd = (d) => d.toISOString().slice(0, 10);
+  for (let m = 1; m <= 12; m += 1) {
+    const now = new Date();
+    const on = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - m, 5));
+    const plus = (n) => ymd(new Date(on.getTime() + n * 86400000));
+    const id = `I${run}-${m}`;
+    inv.push({ Id: id, DocNumber: `HP-${m}`, CustomerRef: { value: m === 2 ? `QJ${run}` : `QS${run}` }, TxnDate: ymd(on), DueDate: plus(15),
+      TotalAmt: m <= 3 ? 12000 : 4000, Balance: 0 });
+    pay.push({ Id: `P${run}-${m}`, TxnDate: plus(20), Line: [{ Amount: m <= 3 ? 12000 : 4000, LinkedTxn: [{ TxnId: id, TxnType: 'Invoice' }] }] });
+  }
+  inv.push({ Id: `I${run}-f`, DocNumber: 'HP-f', CustomerRef: { value: `QF${run}` }, TxnDate: day(30), DueDate: day(15), TotalAmt: 900, Balance: 900 });
+  const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  const realFetch = qbo.io.fetch;
+  const asked = [];
+  qbo.io.fetch = async (url) => {
+    const u = new URL(url);
+    if (u.hostname === 'oauth.platform.intuit.com') return reply(200, { access_token: 'a1', refresh_token: 'r1', expires_in: 3600, x_refresh_token_expires_in: 8640000 });
+    if (u.hostname === 'developer.api.intuit.com') return reply(200, {});
+    assert.strictEqual(u.hostname, 'sandbox-quickbooks.api.intuit.com', 'tests never reach the real QuickBooks');
+    const path = u.pathname.replace(`/v3/company/${realm}/`, '');
+    if (path === `companyinfo/${realm}`) return reply(200, { CompanyInfo: { CompanyName: 'Credit Co' } });
+    if (path !== 'query') return reply(200, {});
+    const q = u.searchParams.get('query');
+    asked.push(q);
+    const page = (rows) => (/startposition 1 /.test(q) ? rows : []);
+    if (/from Customer where Job = true/.test(q)) return reply(200, { QueryResponse: { Customer: page([{ Id: `QJ${run}`, ParentRef: { value: `QS${run}` } }]) } });
+    if (/from Invoice where (TxnDate|MetaData)/.test(q)) return reply(200, { QueryResponse: { Invoice: page(inv) } });
+    if (/from Payment where/.test(q)) return reply(200, { QueryResponse: { Payment: page(pay) } });
+    if (/from CreditMemo where/.test(q)) return reply(200, { QueryResponse: { CreditMemo: page([{ Id: `C${run}`, CustomerRef: { value: `QS${run}` }, TxnDate: day(40), TotalAmt: 300 }]) } });
+    return reply(200, { QueryResponse: {} });
+  };
+  try {
+    const go = new URL(await form('/qbo/connect', {}));
+    await fetch(`${base}/qbo/callback?code=c1&state=${go.searchParams.get('state')}&realmId=${realm}`, { redirect: 'manual' });
+    await qbo.idle();
+    // (Connecting sends the CRM's customers to the pretend QuickBooks; link these two by hand after.)
+    await query('UPDATE customers SET qbo_customer_id = $2 WHERE customer_id = $1', [steady, `QS${run}`]);
+    await query('UPDATE customers SET qbo_customer_id = $2 WHERE customer_id = $1', [fresh, `QF${run}`]);
+    const sales = await signIn('sales');
+    assert.strictEqual(await form('/credit/sync', {}, sales), 'forbidden');
+    assert.match(await form('/credit/sync', {}), /Reading QuickBooks history/);
+    await qbo.idle();
+    assert.ok(asked.some((q) => /TxnDate >= /.test(q)), 'the first read takes two years by date');
+    const { rows: docs } = await query('SELECT * FROM ar_docs WHERE qbo_id LIKE $1', [`I${run}-%`]);
+    assert.strictEqual(docs.length, 13);
+    assert.strictEqual(docs.find((d) => d.qbo_id === `I${run}-2`).customer_id, steady, 'a job counts as its parent');
+    assert.ok(docs.filter((d) => d.customer_id === steady).every((d) => d.paid_on), 'paid on the payment date');
+
+    // Busy months $12,000, paid in 20 days: owes about 12,000 x 35/30 = $14,000; no application caps it at $10,000.
+    let [s] = await Suggest.suggestions({ customerId: steady });
+    assert.strictEqual(s.stats.busy_month, 12000);
+    assert.strictEqual(s.stats.avg_days, 20);
+    assert.strictEqual(s.stats.late_pct, 0);
+    assert.strictEqual(s.suggested, 10000);
+    assert.ok(s.reasons.some((r) => /No credit application on file/.test(r)));
+    assert.strictEqual((await Suggest.suggestions({ customerId: fresh }))[0].suggested, 2500, 'new: the starter limit');
+    // Paperwork on file: the full $14,000.
+    assert.strictEqual(await form(`/customers/${steady}/credit-paperwork`, { credit_application_on: day(1), personal_guarantee: '1' }, sales), 'forbidden');
+    await form(`/customers/${steady}/credit-paperwork`, { credit_application_on: day(1), personal_guarantee: '1', trade_references: 'ABC Supply: pays on time' });
+    [s] = await Suggest.suggestions({ customerId: steady });
+    assert.strictEqual(s.suggested, 14000);
+    let page = await (await fetch(`${base}/customers/${steady}`)).text();
+    assert.match(page, /Suggested limit: \$14,000/);
+    assert.match(page, /ABC Supply: pays on time/);
+    page = await (await fetch(`${base}/credit?show=all`)).text();
+    assert.match(page, new RegExp(`Steady Roofing ${run}`));
+    assert.strictEqual(await form(`/credit/${steady}/use`, {}, sales), 'forbidden');
+    await form(`/credit/${steady}/use`, {});
+    const { rows: [c] } = await query('SELECT credit_limit FROM customers WHERE customer_id = $1', [steady]);
+    assert.strictEqual(Number(c.credit_limit), 14000);
+    const { rows: [lg] } = await query('SELECT reason FROM customer_credit_log WHERE customer_id = $1 ORDER BY log_id DESC LIMIT 1', [steady]);
+    assert.strictEqual(lg.reason, 'Suggested limit');
+
+    // Late payers and money long overdue get less, with the reason.
+    const late = Suggest.work({ credit_application_on: '2026-01-01', credit_limit: null }, [
+      ...Array.from({ length: 6 }, (_, i) => ({ kind: 'invoice', total: 5000, balance: 0, txn_date: day(60 + i * 30), due_date: day(45 + i * 30), paid_on: i < 3 ? day(5 + i * 30) : day(40 + i * 30) })),
+      { kind: 'invoice', total: 2000, balance: 2000, txn_date: day(120), due_date: day(105), paid_on: null },
+    ], [], 0, { starter: 2500, max: 50000, noApplicationCap: 10000 });
+    assert.ok(late.flags.includes('More than 60 days overdue'));
+    assert.ok(late.reasons.some((r) => /paid late/.test(r)));
+    assert.ok(late.suggested < 5000, `less for paying late: ${late.suggested}`);
+
+    // Lien notice reminder on a big job site order.
+    await query("UPDATE app_settings SET value = '100' WHERE key = 'lien_notice_over'");
+    const res = await post('/orders', { customer_id: steady, need_by: '2030-01-01', job_name: 'Lien', fulfillment: 'delivery', job_address_text: '1 Main St, Cheyenne',
+      sections: [{ area: 'roof', items: [{ product_id: await productId('PNL-SL-26'), pieces: 10, length_in: 120, width_in: 18, unit_price: 4, rib: 'flat' }] }] });
+    const oid = Number((await res.json()).redirect.split('/').pop());
+    await query("UPDATE orders SET status = 'confirmed', fulfillment = 'delivery', job_address_text = '1 Main St, Cheyenne' WHERE order_id = $1", [oid]);
+    page = await (await fetch(`${base}/orders/${oid}`)).text();
+    assert.match(page, /send the customer and owner a notice of your right to a lien/);
+    await form(`/orders/${oid}/lien-notice`, {});
+    page = await (await fetch(`${base}/orders/${oid}`)).text();
+    assert.match(page, /Lien notice sent \d{4}-\d{2}-\d{2} \(Test admin\)/);
+  } finally {
+    await query("UPDATE app_settings SET value = '10000' WHERE key = 'lien_notice_over'");
+    await form('/qbo/disconnect', {});
+    await qbo.idle();
+    qbo.io.fetch = realFetch;
+    for (const k of ['QBO_CLIENT_ID', 'QBO_CLIENT_SECRET']) delete process.env[k];
+  }
+});

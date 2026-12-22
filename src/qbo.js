@@ -912,6 +912,70 @@ async function refreshCreditBalances() {
   if (rows.length) await refreshBalances(rows.map((r) => r.customer_id));
 }
 
+// ---- payment history, for suggested credit limits (Tyler 2026-12-22) ----------------------
+// Every row of a query, 1000 at a time.
+async function selectAll(entity, q) {
+  const out = [];
+  for (let start = 1; start < 200000; start += 1000) {
+    const rows = (await select(`${q} startposition ${start} maxresults 1000`))[entity] || [];
+    out.push(...rows);
+    if (rows.length < 1000) break;
+  }
+  return out;
+}
+// Invoices, payments, credit memos and refunds: the last two years the first time, then
+// whatever changed since the last read (about daily, or from the Credit review page).
+async function syncArHistory({ full = false } = {}) {
+  const conn = await connection();
+  if (!conn) throw new QboError('QuickBooks is not connected.');
+  const started = new Date();
+  const from = new Date(Date.now() - 2 * 365 * 86400000).toISOString().slice(0, 10);
+  const since = !full && conn.ar_checked_at ? new Date(new Date(conn.ar_checked_at) - 3600000).toISOString() : null;
+  const where = since ? `MetaData.LastUpdatedTime >= '${since}'` : `TxnDate >= '${from}'`;
+  // QuickBooks customer -> CRM customer; a job (sub-customer) counts as its parent.
+  const { rows: crm } = await query('SELECT customer_id, qbo_customer_id FROM customers WHERE qbo_customer_id IS NOT NULL');
+  const byQbo = new Map(crm.map((c) => [String(c.qbo_customer_id), c.customer_id]));
+  const jobs = await selectAll('Customer', 'select Id, ParentRef from Customer where Job = true');
+  const parent = new Map(jobs.map((j) => [String(j.Id), j.ParentRef && String(j.ParentRef.value)]));
+  const owner = (ref) => {
+    let id = ref && String(ref.value);
+    for (let i = 0; i < 5 && id && !byQbo.has(id) && parent.get(id); i += 1) id = parent.get(id);
+    return id && byQbo.has(id) ? byQbo.get(id) : null;
+  };
+  const save = (kind, d, extra = {}) => query(`INSERT INTO ar_docs (kind, qbo_id, customer_id, qbo_customer, doc_number, txn_date, due_date, total, balance, voided, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+      ON CONFLICT (kind, qbo_id) DO UPDATE SET customer_id = EXCLUDED.customer_id, qbo_customer = EXCLUDED.qbo_customer,
+        doc_number = EXCLUDED.doc_number, txn_date = EXCLUDED.txn_date, due_date = EXCLUDED.due_date, total = EXCLUDED.total,
+        balance = EXCLUDED.balance, voided = EXCLUDED.voided, updated_at = now()`,
+  [kind, String(d.Id), owner(d.CustomerRef), d.CustomerRef ? String(d.CustomerRef.value) : null, d.DocNumber || null, d.TxnDate,
+    d.DueDate || null, Number(d.TotalAmt) || 0, extra.balance ?? null, Boolean(extra.voided)]);
+  const invoices = await selectAll('Invoice', `select * from Invoice where ${where}`);
+  for (const d of invoices) {
+    await save('invoice', d, { balance: Number(d.Balance), voided: Number(d.TotalAmt) === 0 && /voided/i.test(d.PrivateNote || '') });
+  }
+  for (const [entity, kind] of [['CreditMemo', 'credit_memo'], ['RefundReceipt', 'refund']]) {
+    for (const d of await selectAll(entity, `select * from ${entity} where ${where}`)) await save(kind, d);
+  }
+  const payments = await selectAll('Payment', `select * from Payment where ${where}`);
+  for (const p of payments) {
+    await query('DELETE FROM ar_payments WHERE payment_id = $1', [String(p.Id)]);
+    for (const line of p.Line || []) {
+      for (const t of line.LinkedTxn || []) {
+        if (t.TxnType !== 'Invoice') continue;
+        await query(`INSERT INTO ar_payments (payment_id, qbo_invoice, paid_on, amount) VALUES ($1, $2, $3, $4)
+          ON CONFLICT (payment_id, qbo_invoice) DO UPDATE SET paid_on = EXCLUDED.paid_on, amount = ar_payments.amount + EXCLUDED.amount`,
+        [String(p.Id), String(t.TxnId), p.TxnDate, Number(line.Amount) || 0]);
+      }
+    }
+  }
+  // Paid on: the last payment, once nothing is owed.
+  await query(`UPDATE ar_docs d SET paid_on = CASE WHEN d.balance <= 0 AND NOT d.voided
+      THEN (SELECT max(p.paid_on) FROM ar_payments p WHERE p.qbo_invoice = d.qbo_id) END
+    WHERE d.kind = 'invoice'`);
+  await query('UPDATE qbo_connection SET ar_checked_at = $1 WHERE id = 1', [started]);
+  return { invoices: invoices.length, payments: payments.length };
+}
+
 // Invoices by a query (the check page compares them with the CRM).
 async function selectInvoices(q) {
   return (await select(q)).Invoice || [];
@@ -1209,6 +1273,10 @@ function startChecks() {
     await checkCustomers(); await checkEstimates(); await checkDeposits(); await checkInvoicesPaid();
     await Queue.reconcile().catch((err) => console.error('QuickBooks check:', err.message));
     await refreshCreditBalances().catch((err) => console.error('QuickBooks balances:', err.message));
+    const c = await connection();
+    if (c && (!c.ar_checked_at || Date.now() - new Date(c.ar_checked_at) > 20 * 3600000)) {
+      await syncArHistory().catch((err) => console.error('QuickBooks payment history:', err.message));
+    }
   }).catch(() => {});
   setTimeout(tick, 30 * 1000).unref();
   setInterval(tick, CHECK_EVERY_MS).unref();
@@ -1216,7 +1284,7 @@ function startChecks() {
 
 module.exports = {
   io, config, configured, redirectUri, connection, connected, later, idle, idleChain,
-  productItem, customerChanged, orderCompleted, invoiceNeeded, newNumber, sendDeposit, voidInvoice, voidOrderInvoice, selectInvoices, refreshBalances, refreshCreditBalances, pushDeposit, checkDeposits, checkInvoicesPaid, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
+  productItem, customerChanged, orderCompleted, invoiceNeeded, newNumber, sendDeposit, voidInvoice, voidOrderInvoice, selectInvoices, refreshBalances, refreshCreditBalances, syncArHistory, pushDeposit, checkDeposits, checkInvoicesPaid, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
   checkCustomers, checkEstimates, pullEstimate, pullEstimateById, pullEstimateByNumber, syncAllCustomers, connectUrl, finishConnect, disconnect, handleWebhook, startChecks,
   QboError, API_BASE, poField, poStatus: () => poInfo, resetPoField: () => { poCache = null; },
 };

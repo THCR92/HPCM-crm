@@ -289,6 +289,7 @@ router.get('/', async (req, res) => {
     body: html`
     <div class="page-head">
       <h1>Customers</h1>
+      ${can('credit') ? html`<a class="btn" href="/credit">Credit review</a>` : ''}
       ${can('customers') ? html`<a class="btn primary" href="/customers/new">+ New customer</a>` : ''}
     </div>
     <form class="search"><input name="q" value="${q}" placeholder="Search by name or phone"><button class="btn">Search</button></form>
