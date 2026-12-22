@@ -80,7 +80,8 @@ async function loadOrder(id) {
            EXISTS (SELECT 1 FROM order_attachments a WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof) AS has_drawing, p.gauge_id AS product_gauge_id, p.girth_in AS product_girth_in,
            p.flat_extra_in AS product_flat_extra,
            (SELECT pp.coil_extra_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS coil_extra,
-           (SELECT pp.coil_width_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS coil_width,
+           COALESCE(p.coil_width_in, (SELECT pp.coil_width_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id)) AS coil_width,
+           p.standard_length_in AS product_std_length,
            -- Coil needed lists the color with its supplier: that's the coil to pull (Tyler 2026-12-22).
            col.name || CASE WHEN col.finish <> 'smooth' THEN ' (' || col.finish_label || ')' ELSE '' END
              || COALESCE(', ' || col.supplier_name, '') AS coil_color,
@@ -124,7 +125,7 @@ async function loadCatalog() {
            p.needs_pitch AS pitches, p.is_cut_to_length, p.standard_length_in, p.max_length_in, p.girth_in AS girth, p.no_color, p.needs_dims, p.needs_drawing,
            p.flat_extra_in AS flat_extra, p.price_per_flat_in AS rate, cp.unit_price AS price,
            pp.coverage_width_in AS cov, pp.min_coverage_in AS cov_min, pp.max_coverage_in AS cov_max, pp.coil_extra_in AS coil_extra,
-           pp.coil_width_in AS coil_width, pp.fastening::text AS fastening, p.profile_id, pp.name AS profile_name, g.gauge,
+           COALESCE(p.coil_width_in, pp.coil_width_in) AS coil_width, pp.fastening::text AS fastening, p.profile_id, pp.name AS profile_name, g.gauge,
            pp.seam_type, pp.has_rib, pp.picture, pp.blurb,
            pp.closure_product_id AS closure_id, pp.outer_closure_product_id AS outer_closure_id, pp.vented_closure_product_id AS vented_closure_id
     FROM products p
@@ -1193,7 +1194,7 @@ router.get('/:id(\\d+)', async (req, res) => {
   }
 
   // Linear feet of coil each line takes (public/coil-need.js, Tyler 2026-12-22).
-  const coilLine = (i) => ({ category: i.category, pieces: i.pieces, length_in: i.length_in, width_in: i.width_in,
+  const coilLine = (i) => ({ category: i.category, pieces: i.pieces, length_in: i.length_in ?? i.per_length_in ?? i.product_std_length, width_in: i.width_in,
     girth: i.product_girth_in, coil_extra: i.coil_extra, coil_width: i.coil_width, gauge: i.gauge, color_id: i.color_id });
   const sectionTotals = (items) => {
     const sq = items.filter((i) => i.pricing_unit === 'sqft').reduce((a, i) => a + i.billable_qty, 0);

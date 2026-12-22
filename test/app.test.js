@@ -512,6 +512,8 @@ test('coil needed: linear feet per section and per color, gauge and coil width (
   // Trim 11.5" flat: 4 across a 48" coil, so 10 pieces x 10' = 3 lengths = 30 ft.
   assert.deepStrictEqual(C.lineCoil({ category: 'trim', pieces: 10, length_in: 120, width_in: 11.5 }), { width: 48, lf: 30 });
   assert.strictEqual(C.lineCoil({ category: 'accessory', pieces: 3, length_in: 120 }), null);
+  // A downspout from its own 10-1/2" strip: 4 x 10' = 40 ft.
+  assert.deepStrictEqual(C.lineCoil({ category: 'downspout', pieces: 4, length_in: 120, coil_width: 10.5 }), { width: 10.5, lf: 40 });
   assert.strictEqual(C.inches(17.125), '17-1/8');
   const t = C.totals([
     { category: 'trim', pieces: 10, length_in: 120, width_in: 11.5, color_id: 5 },
@@ -525,11 +527,11 @@ test('coil needed: linear feet per section and per color, gauge and coil width (
   const { rows: [col] } = await query(`SELECT c.color_id, c.name, s.name AS supplier FROM colors c JOIN suppliers s USING (supplier_id)
     WHERE c.active ORDER BY c.color_id LIMIT 1`);
   const res = await post('/orders', { customer_id: c.customer_id, sections: [{ area: 'trim', items: [
-    { product_id: ridge, color_id: col.color_id, pieces: 7, length_in: 120, width_in: 14, unit_price: 47.6 }] }] });
+    { product_id: ridge, color_id: col.color_id, pieces: 7, width_in: 14, unit_price: 47.6 }] }] });
   const out = await res.json();
   assert.ok(out.ok, out.error);
   const page = await (await fetch(`${base}${out.redirect}`)).text();
-  // 14" flat: 3 across 48", 7 pieces = 3 lengths of 10' = 30 ft.
+  // No length typed is a standard 10' piece. 14" flat: 3 across 48", 7 pieces = 3 lengths of 10' = 30 ft.
   assert.match(page, /30&#39; of coil/);
   assert.match(page, /Coil needed/);
   assert.ok(page.includes(`${col.name}`) && page.includes(col.supplier.replace(/&/g, '&amp;')));

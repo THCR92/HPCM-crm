@@ -765,7 +765,8 @@
   function coilLine(row) {
     const p = productById.get(Number(row.product_id));
     if (!p) return null;
-    return { category: p.category, pieces: row.pieces, length_in: lengthIn(row), width_in: row.width_in, girth: p.girth,
+    // A piece with no length typed is a standard length (trim and downspouts: 10').
+    return { category: p.category, pieces: row.pieces, length_in: lengthIn(row) || p.standard_length_in, width_in: row.width_in, girth: p.girth,
       coil_extra: p.coil_extra, coil_width: p.coil_width, gauge: p.gauge, color_id: Number(row.color_id) || null };
   }
   function coilBox(coilLines) {

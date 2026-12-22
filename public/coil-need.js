@@ -28,6 +28,8 @@
       return { width, lf: round1((pieces * len) / 12) };
     }
     if (l.category === 'flat_sheet') return { width: TRIM_COIL, lf: round1((pieces * len) / 12) };
+    // A piece made on its own machine from a set strip (downspouts: 2"x3" 10-1/2").
+    if (Number(l.coil_width) > 0) return { width: Number(l.coil_width), lf: round1((pieces * len) / 12) };
     const flat = Number(l.width_in) > 0 ? Number(l.width_in) : Number(l.girth);
     if (!(flat > 0)) return { width: null, lf: round1((pieces * len) / 12) };
     const across = flat <= TRIM_COIL ? Math.max(1, Math.floor(TRIM_COIL / flat)) : 1;
