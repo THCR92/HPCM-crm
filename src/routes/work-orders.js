@@ -111,6 +111,8 @@ router.get('/work-orders/:id(\\d+)', async (req, res) => {
   const { rows: coils } = canLog ? await query(`SELECT c.coil_id, c.coil_tag, c.color_id, c.color_label, c.gauge_id, c.gauge, c.width_in, a.available_lf, c.current_lf
     FROM v_coils c JOIN v_coil_availability a USING (coil_id) ORDER BY c.color_label, c.gauge, c.coil_tag`) : { rows: [] };
   const photos = await proof.photosByLine(w.order_id);
+  // One machine runs several profiles (Tuff Rib, PBR, R): say which ones this needs.
+  const profiles = [...new Set(lines.map((l) => l.item.profile_name).filter(Boolean))];
   const resFor = (l) => reserved.filter((r) => Number(r.order_item_id) === Number(l.order_item_id));
   const runPieces = (l) => runs.filter((r) => Number(r.order_item_id) === Number(l.order_item_id)).reduce((a, r) => a + r.pieces, 0);
 
@@ -135,6 +137,7 @@ router.get('/work-orders/:id(\\d+)', async (req, res) => {
       <dt>Need by</dt><dd>${date(o.need_by)}</dd>
       <dt>Work center</dt><dd>${w.center_name}</dd>
       <dt>Machine / tooling</dt><dd>${w.machine || html`<span class="muted">not set</span>`}${w.tooling ? ` · ${w.tooling}` : ''}</dd>
+      ${profiles.length ? html`<dt>Profiles</dt><dd><strong>${profiles.join(', ')}</strong></dd>` : ''}
       <dt>Operator</dt><dd>${w.operator || html`<span class="muted">not assigned</span>`}</dd>
       <dt>Planned</dt><dd>${w.planned_start ? date(w.planned_start) : html`<span class="muted">not set</span>`}${w.planned_finish ? ` to ${date(w.planned_finish)}` : ''}</dd>
       <dt>Actual</dt><dd>${w.actual_start ? `Started ${dt(w.actual_start)}` : html`<span class="muted">not started</span>`}${w.actual_finish ? ` · finished ${dt(w.actual_finish)}` : ''}</dd>

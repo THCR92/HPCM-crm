@@ -3386,9 +3386,9 @@ test('work orders: one per work center from the revision; runs, rejects, holds, 
 
   // One work order per center, made from Rev 1.
   const wos = (await query(`SELECT w.*, wc.code FROM work_orders w JOIN work_centers wc USING (work_center_id) WHERE order_id = $1 ORDER BY seq`, [id])).rows;
-  assert.deepStrictEqual(wos.map((w) => w.code).sort(), ['PBR', 'PICK', 'TRIM']);
+  assert.deepStrictEqual(wos.map((w) => w.code).sort(), ['PANEL', 'PICK', 'TRIM']);
   assert.ok(wos.every((w) => w.order_rev === 1 && w.status === 'planned'));
-  const wo = wos.find((w) => w.code === 'PBR');
+  const wo = wos.find((w) => w.code === 'PANEL');
   const { order_item_id: item } = await one('SELECT wl.order_item_id FROM work_order_lines wl WHERE work_order_id = $1', [wo.work_order_id]);
 
   // Plan it, then log 4 of 10 panels from the work order.
@@ -3466,7 +3466,7 @@ test('work orders: one per work center from the revision; runs, rejects, holds, 
   assert.match(page, /PBR mill/);
   const csv = await (await fetch(`${base}/work-orders/${wo.work_order_id}/cut-list.csv`)).text();
   assert.match(csv, /^Work order,Order,Rev,Work center,Line/);
-  assert.match(csv, /,2,PBR \/ R panel,1,/);
+  assert.match(csv, /,2,"In-house rollformer \(Tuff Rib, PBR, R panel\)",1,/);
   for (const p of ['/work-orders', '/work-orders?show=all', '/work-centers', `/orders/${id}`]) {
     assert.strictEqual((await fetch(base + p)).status, 200, p);
   }
