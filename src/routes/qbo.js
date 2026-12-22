@@ -132,7 +132,8 @@ router.get('/admin/quickbooks', need('admin'), async (req, res) => {
         <dt>Last check for estimates</dt><dd>${when(conn.estimates_checked_at) || 'Not yet'}</dd>
         <dt>Customers</dt><dd>${counts.linked} matched with QuickBooks${counts.unlinked ? `, ${counts.unlinked} not yet` : ''}${
           counts.errors ? `, ${counts.errors} with a problem` : ''}</dd>
-        <dt>Invoices sent</dt><dd>${orders.sent}${orders.errors ? ` (${orders.errors} with a problem)` : ''}</dd>
+        <dt>Invoices sent</dt><dd>${orders.sent}${orders.errors ? ` (${orders.errors} with a problem)` : ''}
+          · <a href="/admin/quickbooks/invoices">Invoice check</a></dd>
         <dt>Invoice PO box</dt><dd>${poLine()}</dd>
         <dt>Webhook address</dt><dd><code>https://www.hpcmcrm.net/qbo/webhook</code>${cfg.webhookToken ? ' (verifier token set)' : ''}</dd>
       </dl>
@@ -247,8 +248,123 @@ router.post('/customers/:id(\\d+)/qbo', need('customers'), async (req, res) => {
 });
 
 router.post('/orders/:id(\\d+)/qbo', need('approve', 'status'), async (req, res) => {
-  await qbo.orderCompleted(Number(req.params.id));
-  res.redirect(`/orders/${req.params.id}`);
+  await qbo.orderCompleted(Number(req.params.id), { reason: 'Send again pressed', by: userName() });
+  res.redirect(req.body.back === 'check' ? '/admin/quickbooks/invoices' : `/orders/${req.params.id}`);
+});
+
+// A cancelled order's invoice, voided in QuickBooks (Admin, nothing paid on it).
+router.post('/orders/:id(\\d+)/qbo-void', need('admin'), async (req, res) => {
+  await qbo.voidOrderInvoice(Number(req.params.id), { reason: 'Void pressed', by: userName() });
+  res.redirect(req.body.back === 'check' ? '/admin/quickbooks/invoices' : `/orders/${req.params.id}`);
+});
+
+// ---- Invoice check (Tyler 2026-12-22): missing, waiting, failed and mismatched invoices ----
+const money = (n) => (n === null || n === undefined ? '' : `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+const KIND = { invoice: 'Invoice', deposit: 'Deposit invoice', renumber: 'New number + invoice', void: 'Void invoice' };
+
+router.get('/admin/quickbooks/invoices', need('admin'), async (req, res) => {
+  const orderLink = (r) => html`<a href="/orders/${r.order_id}">${r.order_number}</a>`;
+  const sendBtn = (r, label = 'Send again') => html`<form method="post" action="/orders/${r.order_id}/qbo" class="inline">
+    <input type="hidden" name="back" value="check"><button class="btn small">${label}</button></form>`;
+  const { rows: failed } = await query(`
+    SELECT DISTINCT ON (o.order_id) o.order_id, o.order_number, c.display_name, j.kind, j.last_error, j.finished_at, j.attempts,
+      o.qbo_last_error, o.status
+    FROM orders o JOIN customers c USING (customer_id)
+    LEFT JOIN qbo_jobs j ON j.order_id = o.order_id AND j.status = 'failed'
+      AND NOT EXISTS (SELECT 1 FROM qbo_jobs k WHERE k.order_id = j.order_id AND k.kind = j.kind AND k.job_id > j.job_id
+        AND k.status IN ('done', 'pending', 'running', 'skipped'))
+    WHERE (j.job_id IS NOT NULL OR (o.qbo_sync_status = 'error' AND o.status <> 'quote'))
+      AND NOT EXISTS (SELECT 1 FROM qbo_jobs p WHERE p.order_id = o.order_id AND p.status IN ('pending', 'running'))
+    ORDER BY o.order_id DESC, j.job_id DESC LIMIT 200`);
+  const { rows: pending } = await query(`
+    SELECT j.*, o.order_number, c.display_name FROM qbo_jobs j JOIN orders o USING (order_id) JOIN customers c USING (customer_id)
+    WHERE j.status IN ('pending', 'running') ORDER BY j.run_after, j.job_id LIMIT 200`);
+  const { rows: missing } = await query(`
+    SELECT o.order_id, o.order_number, c.display_name, o.status, COALESCE(o.ready_at, o.completed_at) AS since, t.grand_total
+    FROM orders o JOIN customers c USING (customer_id) JOIN v_order_totals t USING (order_id)
+    WHERE o.status IN ('ready', 'completed') AND o.qbo_invoice_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM qbo_jobs j WHERE j.order_id = o.order_id AND j.status IN ('pending', 'running', 'failed'))
+      AND o.qbo_sync_status <> 'error'
+    ORDER BY since DESC NULLS LAST LIMIT 200`);
+  const { rows: mismatched } = await query(`
+    SELECT k.*, o.order_number, o.status, o.qbo_doc_number, c.display_name FROM qbo_invoice_checks k
+    JOIN orders o USING (order_id) JOIN customers c USING (customer_id)
+    WHERE k.problem IS NOT NULL ORDER BY k.order_id DESC LIMIT 200`);
+  const { rows: [last] } = await query('SELECT max(checked_at) AS at, count(*)::int AS n FROM qbo_invoice_checks');
+  const { rows: recent } = await query(`
+    SELECT j.*, o.order_number FROM qbo_jobs j JOIN orders o USING (order_id)
+    WHERE j.status IN ('done', 'cancelled', 'skipped') ORDER BY j.finished_at DESC NULLS LAST LIMIT 25`);
+  const waitingConn = pending.some((j) => j.waiting);
+  const table = (heads, rows) => html`<div class="table-wrap"><table><thead><tr>${heads.map((h) => html`<th>${h}</th>`)}</tr></thead>
+    <tbody>${rows}</tbody></table></div>`;
+  const none = (txt) => html`<p class="muted">${txt}</p>`;
+  const msg = req.query.msg ? html`<div class="notice">${req.query.msg}</div>` : '';
+  res.send(layout({
+    title: 'Invoice check',
+    active: '/admin',
+    body: html`
+    <h1>Invoice check</h1>
+    <p class="muted"><a href="/admin/quickbooks">← QuickBooks</a> · Every invoice the CRM sends waits in a saved line until
+      QuickBooks takes it, and the CRM compares its invoices with QuickBooks about once an hour.
+      Last compared: ${last.at ? when(last.at) : 'not yet'}.</p>
+    ${msg}
+    <form method="post" action="/admin/quickbooks/invoices/check" class="inline"><button class="btn">Compare with QuickBooks now</button></form>
+    ${waitingConn ? html`<div class="alert">Invoices are waiting because QuickBooks needs to be connected again.
+      <a href="/admin/quickbooks">Connect on the QuickBooks page</a> and they'll go automatically.</div>` : ''}
+
+    <div class="card"><h2>Failed (${failed.length})</h2>
+    <p class="muted small">QuickBooks refused these, or they ran out of tries. Fix what it says, then press Send again.</p>
+    ${failed.length ? table(['Order', 'Customer', 'What', 'QuickBooks said', 'When', ''], failed.map((r) => html`<tr>
+      <td>${orderLink(r)}</td><td>${r.display_name}</td><td>${KIND[r.kind] || 'Invoice'}</td>
+      <td class="warn-text">${r.last_error || r.qbo_last_error}</td><td>${when(r.finished_at)}</td>
+      <td>${r.kind === 'deposit' ? html`<a href="/orders/${r.order_id}#deposit">Open</a>` : sendBtn(r)}</td></tr>`)) : none('None.')}</div>
+
+    <div class="card"><h2>Waiting to send (${pending.length})</h2>
+    <p class="muted small">These go on their own. One that QuickBooks didn't answer is tried again after 1, 5 and 15 minutes, then hourly and longer.</p>
+    ${pending.length ? table(['Order', 'Customer', 'What', 'Why', 'Tries', 'Next try', 'Last problem'], pending.map((j) => html`<tr>
+      <td>${orderLink(j)}</td><td>${j.display_name}</td><td>${KIND[j.kind]}</td><td>${j.reason || ''}${j.created_by ? html` <span class="muted">(${j.created_by})</span>` : ''}</td>
+      <td>${j.attempts} of ${j.max_attempts}</td><td>${j.status === 'running' ? 'Sending now' : j.waiting ? 'When QuickBooks is connected' : when(j.run_after)}</td>
+      <td class="small">${j.last_error || ''}</td></tr>`)) : none('Nothing waiting.')}</div>
+
+    <div class="card"><h2>Missing (${missing.length})</h2>
+    <p class="muted small">Ready or completed, but no invoice in QuickBooks and nothing waiting. Orders Ready since this check started
+      are sent automatically; older ones (some from before QuickBooks was connected) are only listed here.</p>
+    ${missing.length ? table(['Order', 'Customer', 'Status', 'Ready since', 'Total', ''], missing.map((r) => html`<tr>
+      <td>${orderLink(r)}</td><td>${r.display_name}</td><td>${r.status}</td><td>${when(r.since)}</td><td>${money(r.grand_total)}</td>
+      <td>${sendBtn(r, 'Send to QuickBooks')}</td></tr>`)) : none('None.')}</div>
+
+    <div class="card"><h2>Don't match QuickBooks (${mismatched.length})</h2>
+    <p class="muted small">Totals with tax, less any deposit invoice. QuickBooks figures tax itself, so a few cents' difference isn't listed.</p>
+    ${mismatched.length ? table(['Order', 'Customer', 'Invoice', 'Here', 'QuickBooks', 'Owed', 'Problem', ''], mismatched.map((r) => html`<tr>
+      <td>${orderLink(r)}</td><td>${r.display_name}</td><td>${r.qbo_doc || r.qbo_doc_number || ''}</td><td>${money(r.crm_total)}</td>
+      <td>${money(r.qbo_total)}</td><td>${money(r.qbo_balance)}</td><td class="warn-text">${r.problem}</td>
+      <td>${r.status === 'cancelled' && /still open/.test(r.problem)
+        ? html`<form method="post" action="/orders/${r.order_id}/qbo-void" class="inline"
+            onsubmit="return confirm('Void invoice ${r.qbo_doc || r.qbo_doc_number} in QuickBooks? This can\'t be undone.')">
+            <input type="hidden" name="back" value="check"><button class="btn small">Void it</button></form>`
+        : r.status !== 'cancelled' && /^Total/.test(r.problem) ? sendBtn(r) : ''}</td></tr>`)) : none(last.n ? 'Everything matches.' : 'Not compared yet.')}</div>
+
+    <div class="card"><h2>Recently done</h2>
+    ${recent.length ? table(['Order', 'What', 'Result', 'When'], recent.map((j) => html`<tr>
+      <td>${orderLink(j)}</td><td>${KIND[j.kind]}</td><td>${j.status === 'done' ? j.result : `${j.status}: ${j.result || ''}`}</td><td>${when(j.finished_at)}</td></tr>`))
+      : none('Nothing yet.')}</div>`,
+  }));
+});
+
+router.post('/admin/quickbooks/invoices/check', need('admin'), async (req, res) => {
+  const Queue = require('../qbo-queue');
+  let note;
+  if (!(await qbo.connected())) note = 'QuickBooks isn\'t connected, so nothing could be compared.';
+  else {
+    try {
+      const out = await qbo.later(() => Queue.reconcile({ force: true }));
+      note = out ? `Compared ${out.checked} invoice${out.checked === 1 ? '' : 's'}: ${out.problems} don't match${out.queued ? `, ${out.queued} missing one${out.queued === 1 ? '' : 's'} queued` : ''}.`
+        : 'Compared.';
+    } catch (err) {
+      note = `QuickBooks couldn't be read: ${err.message}`;
+    }
+  }
+  res.redirect(`/admin/quickbooks/invoices?msg=${encodeURIComponent(note)}`);
 });
 
 // A deposit invoice for part of the order, before the full invoice (Tyler 2026-11-24).

@@ -915,10 +915,15 @@ router.post('/:id(\\d+)/status', async (req, res) => {
     await Reservations.sync(db, Number(req.params.id), userName(), cur.status === 'quote' && APPROVED.includes(status) ? 'Reserved when ordered' : null);
     // Work orders for each work center (Tyler 2026-12-22).
     await WorkOrders.sync(db, Number(req.params.id), userName());
+    // The QuickBooks invoice is made when the order is Ready (Tyler 2026-11-16), and sent again
+    // when it's completed so it has any changes and the order reads Invoiced. The job is saved
+    // with the status change, so a restart or QuickBooks being down can't lose it (2026-12-22).
+    if (status === 'ready' || status === 'completed') {
+      await qbo.invoiceNeeded(db, Number(req.params.id), { reason: status === 'ready' ? 'Marked Ready' : 'Marked Completed', by: userName() });
+    }
+    if (status === 'cancelled' || status === 'quote') await require('../qbo-queue').cancelForOrder(db, Number(req.params.id), `Order ${status === 'quote' ? 'sent back to a quote' : 'cancelled'}`);
   });
-  // The QuickBooks invoice is made when the order is Ready (Tyler 2026-11-16), and sent again
-  // when it's completed so it has any changes and the order reads Invoiced.
-  if (status === 'ready' || status === 'completed') qbo.orderCompleted(Number(req.params.id));
+  if (status === 'ready' || status === 'completed') require('../qbo-queue').kick();
   if (status === 'ready' && cur.status !== 'ready') notices.orderReady(Number(req.params.id));
   res.redirect(back);
 });
@@ -1846,8 +1851,13 @@ async function depositLine(o) {
 // Where a confirmed order stands with QuickBooks, with a button to send it again.
 async function qboLine(o) {
   if (!can('prices') || !(await qbo.connected())) return '';
+  if (o.status === 'cancelled' && o.qbo_invoice_id && o.qbo_sync_status === 'voided') {
+    return html`<p class="no-print muted small">Cancelled. Invoice ${o.qbo_doc_number} was voided in QuickBooks.</p>`;
+  }
   if (o.status === 'cancelled' && o.qbo_invoice_id) {
-    return html`<p class="no-print warn-text">Cancelled, but invoice ${o.qbo_doc_number} is still in QuickBooks: void or delete it there.</p>`;
+    const voidBtn = isAdmin() ? html` <form method="post" action="/orders/${o.order_id}/qbo-void" class="inline"
+        onsubmit="return confirm('Void invoice ${o.qbo_doc_number} in QuickBooks? This can\\'t be undone.')"><button class="btn small">Void it in QuickBooks</button></form>` : '';
+    return html`<p class="no-print warn-text">Cancelled, but invoice ${o.qbo_doc_number} is still in QuickBooks: void or delete it there.${voidBtn}</p>`;
   }
   if (o.status === 'quote' && o.qbo_invoice_id) {
     return html`<p class="no-print warn-text">Invoice ${o.qbo_doc_number} went to QuickBooks when this was an order. It's a quote again, so void or delete that invoice in QuickBooks.</p>`;
@@ -1867,7 +1877,7 @@ async function qboLine(o) {
     return html`<p class="no-print muted small">In QuickBooks as invoice ${o.qbo_doc_number}.${paid}${retry}</p>`;
   }
   if (['confirmed', 'in_production'].includes(o.status)) return html`<p class="no-print muted small">The invoice goes to QuickBooks when this order is Ready.</p>`;
-  if (o.qbo_sync_status === 'pending') return html`<p class="no-print muted small">Sending to QuickBooks…</p>`;
+  if (o.qbo_sync_status === 'pending') return html`<p class="no-print muted small">Sending to QuickBooks…${o.qbo_last_error ? html` ${o.qbo_last_error}` : ''}</p>`;
   return html`<p class="no-print muted small">Not in QuickBooks yet${retry}</p>`;
 }
 

@@ -1743,6 +1743,273 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
   assert.strictEqual((await query('SELECT count(*)::int AS n FROM qbo_connection')).rows[0].n, 0);
 });
 
+test('QuickBooks invoice queue: saved jobs, one worker per order, lost answers, restarts, sign-in, payments, cancels, check page', async () => {
+  const qbo = require('../src/qbo');
+  const Queue = require('../src/qbo-queue');
+  Object.assign(process.env, { QBO_CLIENT_ID: 'test-id', QBO_CLIENT_SECRET: 'test-secret' });
+  const realm = `9140${Date.now()}`;
+  const run = Date.now();
+  // A pretend QuickBooks (the sandbox address: never the real books).
+  const qb = { customers: new Map(), items: new Map(), invoices: new Map(), accounts: new Map(), seen: new Map(), next: 1,
+    creates: 0, loseNext: false, hideLookup: false, down: 0, badGrant: false };
+  const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  const save = (map, body) => {
+    const old = body.Id && map.get(body.Id);
+    const id = old ? body.Id : String(qb.next++);
+    const rec = { ...(body.sparse && old ? old : {}), ...body, Id: id, SyncToken: old ? String(Number(old.SyncToken) + 1) : '0' };
+    if (map === qb.invoices && !old) Object.assign(rec, { TotalAmt: 100, Balance: 100 });
+    if (rec.Active === undefined) rec.Active = true;
+    map.set(id, rec);
+    return rec;
+  };
+  const realFetch = qbo.io.fetch;
+  qbo.io.fetch = async (url, opts = {}) => {
+    const u = new URL(url);
+    if (u.hostname === 'oauth.platform.intuit.com') {
+      if (qb.badGrant) return reply(400, { error: 'invalid_grant' });
+      return reply(200, { access_token: 'a1', refresh_token: 'r1', expires_in: 3600, x_refresh_token_expires_in: 8640000 });
+    }
+    if (u.hostname === 'developer.api.intuit.com') return reply(200, {});
+    assert.strictEqual(u.hostname, 'sandbox-quickbooks.api.intuit.com', 'tests never reach the real QuickBooks');
+    const path = u.pathname.replace(`/v3/company/${realm}/`, '');
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    if (qb.down > 0 && path === 'invoice') { qb.down -= 1; return reply(503, { Fault: { Error: [{ Message: 'Service Unavailable' }] } }); }
+    // Like Intuit: the same requestid gets the first answer again.
+    const rid = u.searchParams.get('requestid');
+    if (opts.method === 'POST' && qb.seen.has(rid)) return reply(200, qb.seen.get(rid));
+    const remember = (out) => { if (opts.method === 'POST') qb.seen.set(rid, out); return reply(200, out); };
+    if (path === `companyinfo/${realm}`) return reply(200, { CompanyInfo: { CompanyName: 'Queue Co' } });
+    if (path === 'preferences') return reply(200, { Preferences: {} });
+    if (path === 'customer') return remember({ Customer: save(qb.customers, body) });
+    if (path === 'item') return remember({ Item: save(qb.items, body) });
+    if (path === 'account') return remember({ Account: save(qb.accounts, body) });
+    if (path === 'invoice' && u.searchParams.get('operation') === 'void') {
+      const inv = qb.invoices.get(body.Id);
+      Object.assign(inv, { TotalAmt: 0, Balance: 0, PrivateNote: `Voided - ${inv.PrivateNote || ''}`, SyncToken: String(Number(inv.SyncToken) + 1) });
+      return remember({ Invoice: inv });
+    }
+    if (path === 'invoice') {
+      if (!body.Id) qb.creates += 1;
+      const out = { Invoice: save(qb.invoices, body) };
+      qb.seen.set(rid, out);
+      // Made in QuickBooks, but the answer never gets back.
+      if (qb.loseNext) { qb.loseNext = false; throw new TypeError('fetch failed'); }
+      return reply(200, out);
+    }
+    let m = path.match(/^(customer|invoice)\/([\w-]+)$/);
+    if (m) {
+      const rec = (m[1] === 'customer' ? qb.customers : qb.invoices).get(m[2]);
+      return rec ? reply(200, { [m[1] === 'customer' ? 'Customer' : 'Invoice']: rec }) : reply(400, { Fault: { Error: [{ Message: 'Object Not Found' }] } });
+    }
+    if (path === 'query') {
+      const q = u.searchParams.get('query');
+      if (/from Account/.test(q)) return reply(200, { QueryResponse: { Account: [{ Id: '79', Name: 'Sales of Product Income' }] } });
+      m = q.match(/from (Customer|Item) where (?:DisplayName|Name) = '((?:[^'\\]|\\.)*)'/);
+      if (m) {
+        const map = m[1] === 'Customer' ? qb.customers : qb.items;
+        return reply(200, { QueryResponse: { [m[1]]: [...map.values()].filter((r) => (r.DisplayName || r.Name) === m[2].replace(/\\(.)/g, '$1')) } });
+      }
+      if (/from Customer startposition/.test(q)) return reply(200, { QueryResponse: { Customer: [] } });
+      m = q.match(/from Invoice where Id in \(([^)]*)\)/);
+      if (m) {
+        const ids = m[1].split(',').map((x) => x.trim().replace(/'/g, ''));
+        return reply(200, { QueryResponse: { Invoice: ids.map((x) => qb.invoices.get(x)).filter(Boolean) } });
+      }
+      m = q.match(/from Invoice where DocNumber = '([^']*)'/);
+      if (m) return reply(200, { QueryResponse: { Invoice: qb.hideLookup ? [] : [...qb.invoices.values()].filter((i) => i.DocNumber === m[1]) } });
+      if (/from (CreditMemo|SalesReceipt|RefundReceipt|Estimate)/.test(q)) return reply(200, { QueryResponse: {} });
+    }
+    if (path === 'cdc') return reply(200, { CDCResponse: [{ QueryResponse: [{}] }] });
+    throw new Error(`pretend QuickBooks doesn't know ${opts.method || 'GET'} ${path}`);
+  };
+  const form = (path, body) => fetch(base + path, { method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString() })
+    .then((r) => decodeURIComponent(r.headers.get('location') || ''));
+  const connect = async () => {
+    const go = new URL(await form('/qbo/connect', {}));
+    await fetch(`${base}/qbo/callback?code=c1&state=${go.searchParams.get('state')}&realmId=${realm}`, { redirect: 'manual' });
+  };
+  const ord = (id) => query('SELECT * FROM orders WHERE order_id = $1', [id]).then((r) => r.rows[0]);
+  const jobs = (id) => query('SELECT * FROM qbo_jobs WHERE order_id = $1 ORDER BY job_id', [id]).then((r) => r.rows);
+  const invoicesNumbered = (n) => [...qb.invoices.values()].filter((i) => i.DocNumber === n);
+  const dueNow = () => query("UPDATE qbo_jobs SET run_after = now() WHERE status = 'pending'");
+  try {
+    await query('DELETE FROM qbo_jobs');
+    await connect();
+    await qbo.idle();
+    const cust = Number((await form('/customers', { display_name: `Queue Roofing ${run}` })).split('/').pop());
+    await qbo.idle();
+    const newOrder = async (price = 4) => {
+      const res = await post('/orders', { customer_id: cust, need_by: '2030-01-01', job_name: 'Queue',
+        sections: [{ area: 'roof', items: [{ product_id: await productId('PNL-SL-26'), pieces: 10, length_in: 120, width_in: 18, unit_price: price, rib: 'flat' }] }] });
+      const id = Number((await res.json()).redirect.split('/').pop());
+      await form(`/orders/${id}/status`, { status: 'confirmed' });
+      await addPhotos(id);
+      return id;
+    };
+
+    // Marking Ready saves the invoice job with the status change; the job sends it once.
+    const a = await newOrder();
+    await form(`/orders/${a}/status`, { status: 'ready' });
+    await qbo.idle();
+    let [ja] = await jobs(a);
+    assert.deepStrictEqual([ja.kind, ja.reason, ja.status, ja.attempts], ['invoice', 'Marked Ready', 'done', 1]);
+    const A = await ord(a);
+    assert.strictEqual(invoicesNumbered(A.order_number).length, 1);
+    assert.strictEqual(A.qbo_sync_status, 'synced');
+    // Saving the order before Ready doesn't queue anything.
+    const quiet = await newOrder();
+    await qbo.idle();
+    assert.strictEqual((await jobs(quiet)).length, 0);
+
+    // QuickBooks makes the invoice but the answer is lost: tried again, and the same request id
+    // gets the same invoice back (even when looking it up by number misses it).
+    const b = await newOrder();
+    qb.loseNext = true;
+    qb.hideLookup = true;
+    await form(`/orders/${b}/status`, { status: 'ready' });
+    await qbo.idle();
+    let [jb] = await jobs(b);
+    assert.deepStrictEqual([jb.status, jb.attempts], ['pending', 1]);
+    assert.match(jb.last_error, /fetch failed/);
+    assert.match((await ord(b)).qbo_last_error, /Trying again automatically/);
+    await dueNow();
+    await qbo.idle();
+    [jb] = await jobs(b);
+    assert.deepStrictEqual([jb.status, jb.attempts], ['done', 2]);
+    const B = await ord(b);
+    assert.strictEqual(invoicesNumbered(B.order_number).length, 1, 'not made twice');
+    assert.ok(B.qbo_invoice_id);
+    qb.hideLookup = false;
+
+    // QuickBooks down: tried again later, with the order still waiting.
+    const c = await newOrder();
+    qb.down = 1;
+    await form(`/orders/${c}/status`, { status: 'ready' });
+    await qbo.idle();
+    assert.strictEqual((await jobs(c))[0].status, 'pending');
+    assert.ok(new Date((await jobs(c))[0].run_after) > new Date(), 'waits before trying again');
+    await dueNow();
+    await qbo.idle();
+    assert.strictEqual((await jobs(c))[0].status, 'done');
+    assert.strictEqual(invoicesNumbered((await ord(c)).order_number).length, 1);
+
+    // Two workers at once (the old and new app during a deploy): only one gets the order.
+    const d = await newOrder();
+    await query("UPDATE orders SET status = 'ready', ready_at = now() WHERE order_id = $1", [d]);
+    await Queue.enqueue(null, d, 'invoice', { reason: 'test' });
+    await Queue.enqueue(null, d, 'invoice', { reason: 'asked again' });
+    await Queue.enqueue(null, d, 'deposit', { payload: { pct: 50 } });
+    assert.strictEqual((await jobs(d)).length, 2, 'asking again reuses the waiting job');
+    const [w1, w2] = await Promise.all([Queue.claim('worker-1'), Queue.claim('worker-2')]);
+    const got = [w1, w2].filter(Boolean);
+    assert.strictEqual(got.length, 1, 'one worker per order');
+    assert.strictEqual(await Queue.claim('worker-3'), null, 'the deposit waits while the invoice is being sent');
+    await qbo.later(() => Queue.run(got[0]));
+    await query("UPDATE qbo_jobs SET status = 'cancelled' WHERE order_id = $1 AND kind = 'deposit'", [d]);
+    assert.strictEqual(invoicesNumbered((await ord(d)).order_number).length, 1);
+
+    // The app stopped part way through a job: once its lease is up, it runs again, once.
+    const e = await newOrder();
+    await query("UPDATE orders SET status = 'ready', ready_at = now() WHERE order_id = $1", [e]);
+    const je = await Queue.enqueue(null, e, 'invoice', { reason: 'test' });
+    await query("UPDATE qbo_jobs SET status = 'running', locked_by = 'gone', locked_at = now() - interval '1 hour', attempts = 1 WHERE job_id = $1", [je.job_id]);
+    await qbo.idle();
+    const [je2] = await jobs(e);
+    assert.deepStrictEqual([je2.status, je2.attempts], ['done', 2]);
+    assert.strictEqual(invoicesNumbered((await ord(e)).order_number).length, 1);
+
+    // The QuickBooks sign-in expires: jobs wait without using up tries, and go once it's connected again.
+    const f = await newOrder();
+    qb.badGrant = true;
+    await query("UPDATE qbo_connection SET access_expires_at = now() - interval '1 hour'");
+    await form(`/orders/${f}/status`, { status: 'ready' });
+    await qbo.idle();
+    let [jf] = await jobs(f);
+    assert.deepStrictEqual([jf.status, jf.attempts, jf.waiting], ['pending', 0, 'QuickBooks needs to be connected']);
+    assert.match(await (await fetch(`${base}/admin/quickbooks/invoices`)).text(), /QuickBooks needs to be connected again/);
+    qb.badGrant = false;
+    await connect();
+    await qbo.idle();
+    [jf] = await jobs(f);
+    assert.strictEqual(jf.status, 'done');
+    assert.ok((await ord(f)).qbo_invoice_id);
+
+    // Part paid, then paid: the check reads the balance.
+    const invA = qb.invoices.get(A.qbo_invoice_id);
+    const totalA = Number((await query(`SELECT round(${Queue.EXPECTED_TOTAL}, 2) AS t FROM orders o JOIN v_order_totals t USING (order_id) WHERE o.order_id = $1`, [a])).rows[0].t);
+    Object.assign(invA, { TotalAmt: totalA, Balance: Math.round(totalA * 50) / 100 });
+    await qbo.later(() => Queue.reconcile({ force: true }));
+    assert.strictEqual(Number((await ord(a)).invoice_balance), Math.round(totalA * 50) / 100);
+    assert.strictEqual((await query('SELECT problem FROM qbo_invoice_checks WHERE order_id = $1', [a])).rows[0].problem, null);
+    assert.match(await (await fetch(`${base}/orders/${a}`)).text(), /still owed/);
+    // Paid in full, then the order comes to less than was paid: the invoice is left alone and a person is asked.
+    invA.Balance = 0;
+    await query('UPDATE order_items SET unit_price = unit_price / 4 WHERE order_id = $1', [a]);
+    await form(`/orders/${a}/qbo`, {});
+    await qbo.idle();
+    const failedA = (await jobs(a)).at(-1);
+    assert.strictEqual(failedA.status, 'failed');
+    assert.match(failedA.last_error, /already paid .* credit memo or refund/);
+    assert.strictEqual(invA.TotalAmt, totalA, 'paid invoice unchanged');
+    let check = await (await fetch(`${base}/admin/quickbooks/invoices`)).text();
+    assert.match(check, /Failed \(\d+\)[\s\S]*already paid/);
+    // More than was paid: it's updated and owed again.
+    await query('UPDATE order_items SET unit_price = unit_price * 8 WHERE order_id = $1', [a]);
+    invA.Balance = 0;
+    await form(`/orders/${a}/qbo`, {});
+    await qbo.idle();
+    assert.strictEqual((await jobs(a)).at(-1).status, 'done');
+
+    // Totals that don't match are listed.
+    qb.invoices.get(B.qbo_invoice_id).TotalAmt = 1;
+    // Ready since the queue started but never sent (say the job was removed): the check sends it.
+    const g = await newOrder();
+    await query("UPDATE orders SET status = 'ready', ready_at = now() WHERE order_id = $1", [g]);
+    await qbo.later(() => Queue.reconcile({ force: true }));
+    await qbo.idle();
+    assert.strictEqual((await jobs(g))[0].reason, 'Found missing by the check');
+    assert.ok((await ord(g)).qbo_invoice_id);
+    assert.match((await query('SELECT problem FROM qbo_invoice_checks WHERE order_id = $1', [b])).rows[0].problem, /Total is \$1\.00 in QuickBooks/);
+
+    // Cancelled: waiting jobs go, the open invoice is listed, and an Admin can void it.
+    await Queue.enqueue(null, c, 'invoice', { reason: 'waiting' });
+    await query("UPDATE qbo_jobs SET run_after = now() + interval '1 hour' WHERE order_id = $1 AND status = 'pending'", [c]);
+    await form(`/orders/${c}/status`, { status: 'cancelled' });
+    assert.strictEqual((await ord(c)).status, 'cancelled');
+    assert.strictEqual((await jobs(c)).at(-1).status, 'cancelled');
+    await qbo.later(() => Queue.reconcile({ force: true }));
+    check = await (await fetch(`${base}/admin/quickbooks/invoices`)).text();
+    assert.match(check, /Order cancelled, but the invoice is still open[\s\S]*Void it/);
+    assert.match(await (await fetch(`${base}/orders/${c}`)).text(), /Void it in QuickBooks/);
+    await form(`/orders/${c}/qbo-void`, { back: 'check' });
+    await qbo.idle();
+    const C = await ord(c);
+    assert.strictEqual(C.qbo_sync_status, 'voided');
+    assert.strictEqual(qb.invoices.get(C.qbo_invoice_id).TotalAmt, 0);
+    await qbo.later(() => Queue.reconcile({ force: true }));
+    assert.strictEqual((await query('SELECT problem FROM qbo_invoice_checks WHERE order_id = $1', [c])).rows[0].problem, null);
+    assert.match(await (await fetch(`${base}/orders/${c}`)).text(), /was voided in QuickBooks/);
+    // Not when anything is paid on it.
+    await form(`/orders/${f}/status`, { status: 'cancelled' });
+    qb.invoices.get((await ord(f)).qbo_invoice_id).Balance = 0;
+    await form(`/orders/${f}/qbo-void`, {});
+    await qbo.idle();
+    assert.match((await jobs(f)).at(-1).last_error, /has payments on it/);
+
+    check = await (await fetch(`${base}/admin/quickbooks/invoices`)).text();
+    assert.match(check, /Don.t match QuickBooks/);
+    assert.match(check, /Recently done/);
+    assert.ok(qb.creates >= 7);
+  } finally {
+    await form('/qbo/disconnect', {});
+    await qbo.idle();
+    qbo.io.fetch = realFetch;
+    for (const k of ['QBO_CLIENT_ID', 'QBO_CLIENT_SECRET']) delete process.env[k];
+    await query("DELETE FROM qbo_jobs WHERE status IN ('pending', 'running')");
+  }
+});
+
 test('deleting: quotes and cancelled orders, customers without orders; real orders stay', async () => {
   const form = (path, body = {}) => fetch(base + path, { method: 'POST', redirect: 'manual',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString() })

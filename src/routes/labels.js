@@ -533,8 +533,10 @@ router.post('/orders/:id(\\d+)/handoff', async (req, res) => {
         delivered_on = (now() AT TIME ZONE 'America/Denver')::date
       WHERE order_id = $1`, [orderId, userName(), method, clean(req.body.received_by), clean(req.body.note)]);
     await syncOrderSupplies(db, orderId, userName());
+    // Saved with the handoff, so the invoice update can't be lost (Tyler 2026-12-22).
+    await qbo.invoiceNeeded(db, orderId, { reason: 'Picked up or delivered', by: userName() });
   });
-  qbo.orderCompleted(orderId);
+  require('../qbo-queue').kick();
   res.redirect(`/orders/${orderId}`);
 });
 

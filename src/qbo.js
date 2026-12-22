@@ -123,6 +123,11 @@ async function accessToken(conn, force = false) {
 }
 
 // ---- API calls -----------------------------------------------------------------
+// The same request id every time a job asks for the same thing (a uuid made from the job's id).
+const stableId = (opId, what) => {
+  const h = crypto.createHash('sha1').update(`${opId}:${what}`).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-${((parseInt(h[16], 16) & 3) | 8).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+};
 const faultMessage = (body) => {
   const e = body && body.Fault && body.Fault.Error && body.Fault.Error[0];
   return e ? [e.Message, e.Detail].filter(Boolean).join(': ') : null;
@@ -132,7 +137,9 @@ const faultMessage = (body) => {
 async function api(method, path, body, log) {
   const conn = await connection();
   if (!conn) throw new QboError('QuickBooks is not connected.');
-  const requestId = crypto.randomUUID();
+  // A job's create uses the job's own id, so asking twice (an answer lost on the way back)
+  // gets the same invoice from QuickBooks, not a second one.
+  const requestId = (log && log.requestId) || crypto.randomUUID();
   let url = `${API_BASE[conn.environment]}/v3/company/${conn.realm_id}/${path}`;
   url += `${url.includes('?') ? '&' : '?'}minorversion=${MINOR_VERSION}`;
   if (method === 'POST') url += `&requestid=${requestId}`;
@@ -144,6 +151,7 @@ async function api(method, path, body, log) {
       method,
       headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(60 * 1000),
     });
     const text = await res.text();
     try { json = text ? JSON.parse(text) : {}; } catch { json = { text }; }
@@ -179,7 +187,9 @@ function later(job) {
   chain = p;
   return p;
 }
-const idle = () => chain;
+const idleChain = () => chain;
+// Nothing queued is due and nothing is running (the tests wait on this).
+const idle = () => require('./qbo-queue').idle();
 const connected = async () => configured() && Boolean(await connection());
 
 // ---- customers: CRM <-> QuickBooks --------------------------------------------------
@@ -797,9 +807,10 @@ const STILL_SENT = ['confirmed', 'in_production'];
 // Sends a confirmed order to QuickBooks as an invoice (or updates the one it
 // already has). Once the order is completed, with the real QuickBooks company it
 // then reads Invoiced and is locked; with the test company it stays Completed.
-async function pushInvoice(orderId) {
+async function pushInvoice(orderId, op = {}) {
   const { rows: [o] } = await query(`
-    SELECT o.*, c.qbo_customer_id, c.email AS customer_email, c.invoice_email, t.tax_amount, t.tax_exempt AS tax_exempt_effective
+    SELECT o.*, c.qbo_customer_id, c.email AS customer_email, c.invoice_email, t.tax_amount, t.tax_exempt AS tax_exempt_effective,
+      round(${require('./qbo-queue').EXPECTED_TOTAL}, 2) AS expected_total
     FROM orders o JOIN customers c USING (customer_id) JOIN v_order_totals t USING (order_id)
     WHERE o.order_id = $1`, [orderId]);
   // Invoices start when the order is Ready (Tyler 2026-11-16; was when ordered). One already
@@ -831,9 +842,18 @@ async function pushInvoice(orderId) {
           + 'Press "Use a new number" to give this order the next free number.');
       }
     }
+    // Already paid (or part paid) and the order now comes to less than was paid: QuickBooks
+    // would have to give money back, which only a person can decide. The invoice stays as is.
+    if (existing) {
+      const paid = round2(Number(existing.TotalAmt) - Number(existing.Balance) - Number(existing.Deposit || 0));
+      if (paid > 0 && Number(o.expected_total) + Number(body.Deposit || 0) < paid - 0.05) {
+        throw new QboError(`The customer has already paid ${money(paid)} on invoice ${existing.DocNumber}, more than the order's new total `
+          + `(${money(o.expected_total)}). The invoice was left as it was: give them a credit memo or refund in QuickBooks for the difference.`);
+      }
+    }
     const out = existing
       ? await api('POST', invoicePath(po), { ...body, Id: existing.Id, SyncToken: existing.SyncToken, sparse: true }, { ...log, op: 'update' })
-      : await api('POST', invoicePath(po), body, { ...log, op: 'create' });
+      : await api('POST', invoicePath(po), body, { ...log, op: 'create', requestId: op.opId ? stableId(op.opId, 'inv') : null });
     notePoResult(po, o.po_number, out.Invoice);
     const conn = await connection();
     await query(`UPDATE orders SET qbo_invoice_id = $1, qbo_doc_number = $2, qbo_sync_token = $3,
@@ -845,18 +865,37 @@ async function pushInvoice(orderId) {
       Number.isFinite(Number(out.Invoice.Balance)) ? Number(out.Invoice.Balance) : null]);
     return out.Invoice.Id;
   } catch (err) {
+    // The queue decides: try again later, wait for a connection, or stop and alert the Admins.
     await query("UPDATE orders SET qbo_sync_status = 'error', qbo_last_error = $1 WHERE order_id = $2", [err.message, o.order_id]);
-    require('./alerts').alert(`invoice:${o.order_id}`, `invoice ${o.order_number} didn't go to QuickBooks`, [
-      `Order ${o.order_number} couldn't be sent to QuickBooks as an invoice.`, '', `QuickBooks said: ${err.message}`, '',
-      `Open the order to fix it and press Send again: ${(process.env.PUBLIC_URL || 'https://www.hpcmcrm.net').replace(/\/$/, '')}/orders/${o.order_id}`]);
     throw err;
   }
+}
+
+// Voids a cancelled order's invoice (an Admin presses it on the check page). Not when any
+// of it is paid: that needs a refund or credit, which a person does in QuickBooks.
+async function voidInvoice(orderId) {
+  const { rows: [o] } = await query('SELECT order_id, status, qbo_invoice_id, qbo_doc_number FROM orders WHERE order_id = $1', [orderId]);
+  if (!o || !o.qbo_invoice_id) return 'No invoice to void';
+  if (o.status !== 'cancelled') throw new QboError('Only a cancelled order\'s invoice is voided from here.');
+  const inv = (await api('GET', `invoice/${encodeURIComponent(o.qbo_invoice_id)}`)).Invoice;
+  if (Number(inv.TotalAmt) - Number(inv.Balance) > 0.004) {
+    throw new QboError(`Invoice ${inv.DocNumber} has payments on it, so it wasn't voided. Refund or credit the customer in QuickBooks.`);
+  }
+  await api('POST', 'invoice?operation=void', { Id: inv.Id, SyncToken: inv.SyncToken },
+    { entity: 'Invoice', table: 'orders', id: o.order_id, op: 'void' });
+  await query("UPDATE orders SET qbo_sync_status = 'voided', qbo_last_error = NULL, invoice_balance = 0 WHERE order_id = $1", [orderId]);
+  return `Voided ${inv.DocNumber}`;
+}
+
+// Invoices by a query (the check page compares them with the CRM).
+async function selectInvoices(q) {
+  return (await select(q)).Invoice || [];
 }
 
 // The deposit invoice (Tyler 2026-11-24): its own invoice, HP-n-D, for pct% of the order's
 // total with tax, due on receipt. It can be changed until any of it is paid.
 // Or a set dollar amount instead of a percent (Tyler 2026-12-04): pct is then null.
-async function pushDeposit(orderId, pct, dollars = null) {
+async function pushDeposit(orderId, pct, dollars = null, op = {}) {
   const { rows: [o] } = await query(`
     SELECT o.*, c.qbo_customer_id, c.email AS customer_email, c.invoice_email, t.grand_total
     FROM orders o JOIN customers c USING (customer_id) JOIN v_order_totals t USING (order_id)
@@ -919,7 +958,7 @@ async function pushDeposit(orderId, pct, dollars = null) {
     };
     const out = existing
       ? await api('POST', invoicePath(po), { ...body, Id: existing.Id, SyncToken: existing.SyncToken, sparse: true }, { ...log, op: 'update' })
-      : await api('POST', invoicePath(po), body, { ...log, op: 'create' });
+      : await api('POST', invoicePath(po), body, { ...log, op: 'create', requestId: op.opId ? stableId(op.opId, 'dep') : null });
     notePoResult(po, o.po_number, out.Invoice);
     await query(`UPDATE orders SET deposit_pct = $1, deposit_invoice_amount = $2, qbo_deposit_invoice_id = $3, deposit_doc_number = $4,
         deposit_invoiced_at = now(), deposit_balance = $5, deposit_paid_at = NULL, deposit_error = NULL WHERE order_id = $6`,
@@ -1003,13 +1042,25 @@ async function renumberOrder(orderId) {
 // Each checks for a connection first, so nothing happens until QuickBooks is set up.
 const whenConnected = (job) => later(async () => { if (await connected()) return job(); return null; });
 const customerChanged = (customerId) => whenConnected(() => pushCustomer(customerId));
-const orderCompleted = (orderId) => whenConnected(() => pushInvoice(orderId));
-const sendDeposit = (orderId, pct, dollars = null) => whenConnected(() => pushDeposit(orderId, pct, dollars));
-const newNumber = (orderId) => whenConnected(async () => {
-  const n = await renumberOrder(orderId);
-  if (n) await pushInvoice(orderId);
-  return n;
-});
+// Invoice work goes through the saved queue (src/qbo-queue.js); these add a job and start it.
+// Pass db to add the job in the caller's transaction (an order marked Ready).
+const queueJob = async (orderId, kind, opts = {}, db = null) => {
+  const Queue = require('./qbo-queue');
+  if (!configured()) return null; // no QuickBooks on this site (the check catches up once there is)
+  if (kind === 'invoice') {
+    const { rows: [o] } = await (db || { query }).query('SELECT status, qbo_invoice_id FROM orders WHERE order_id = $1', [orderId]);
+    if (!o || !(INVOICEABLE.includes(o.status) || (o.qbo_invoice_id && STILL_SENT.includes(o.status)))) return null;
+  }
+  const j = await Queue.enqueue(db, orderId, kind, opts);
+  if (!db) await Queue.kick();
+  return j;
+};
+const orderCompleted = (orderId, opts = {}) => queueJob(orderId, 'invoice', opts)
+  .catch((err) => console.error('QuickBooks queue:', err.message));
+const invoiceNeeded = (db, orderId, opts = {}) => queueJob(orderId, 'invoice', opts, db);
+const sendDeposit = (orderId, pct, dollars = null, opts = {}) => queueJob(orderId, 'deposit', { ...opts, payload: { pct, dollars } });
+const newNumber = (orderId, opts = {}) => queueJob(orderId, 'renumber', opts);
+const voidOrderInvoice = (orderId, opts = {}) => queueJob(orderId, 'void', opts);
 
 // ---- connecting -----------------------------------------------------------------------
 async function connectUrl(req, userId) {
@@ -1051,6 +1102,8 @@ async function finishConnect(req, { code, state, realmId }, by) {
   if (info && info.CompanyInfo) await query('UPDATE qbo_connection SET company_name = $1 WHERE id = 1', [info.CompanyInfo.CompanyName]);
   // The first customer sync runs on its own; the person doesn't wait for it.
   later(syncAllCustomers);
+  // Invoices waiting for the connection go now.
+  require('./qbo-queue').connectionBack().catch(() => {});
 }
 
 // Ids from another QuickBooks company mean nothing in this one. Orders already
@@ -1125,14 +1178,19 @@ async function handleWebhook(rawBody, signature) {
 // The catch-up check, every few minutes while the app runs. It also keeps the
 // QuickBooks sign-in fresh (it lapses after 100 days without use).
 function startChecks() {
-  const tick = () => whenConnected(async () => { await checkCustomers(); await checkEstimates(); await checkDeposits(); await checkInvoicesPaid(); }).catch(() => {});
+  const Queue = require('./qbo-queue');
+  Queue.start();
+  const tick = () => whenConnected(async () => {
+    await checkCustomers(); await checkEstimates(); await checkDeposits(); await checkInvoicesPaid();
+    await Queue.reconcile().catch((err) => console.error('QuickBooks check:', err.message));
+  }).catch(() => {});
   setTimeout(tick, 30 * 1000).unref();
   setInterval(tick, CHECK_EVERY_MS).unref();
 }
 
 module.exports = {
-  io, config, configured, redirectUri, connection, connected, later, idle,
-  productItem, customerChanged, orderCompleted, newNumber, sendDeposit, pushDeposit, checkDeposits, checkInvoicesPaid, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
+  io, config, configured, redirectUri, connection, connected, later, idle, idleChain,
+  productItem, customerChanged, orderCompleted, invoiceNeeded, newNumber, sendDeposit, voidInvoice, voidOrderInvoice, selectInvoices, pushDeposit, checkDeposits, checkInvoicesPaid, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
   checkCustomers, checkEstimates, pullEstimate, pullEstimateById, pullEstimateByNumber, syncAllCustomers, connectUrl, finishConnect, disconnect, handleWebhook, startChecks,
   QboError, API_BASE, poField, poStatus: () => poInfo, resetPoField: () => { poCache = null; },
 };
