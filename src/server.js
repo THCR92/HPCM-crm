@@ -43,6 +43,7 @@ app.use('/', require('./routes/admin'));
 app.use('/', require('./routes/catalog'));
 app.use('/', require('./routes/inventory'));
 app.use('/', require('./routes/flatsheets'));
+app.use('/', require('./routes/controls').router);
 app.use('/', require('./routes/shop'));
 app.use('/', require('./routes/work-orders'));
 

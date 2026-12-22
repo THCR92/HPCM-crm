@@ -2010,6 +2010,143 @@ test('QuickBooks invoice queue: saved jobs, one worker per order, lost answers, 
   }
 });
 
+test('credit and margin: limits without double counting, stale balances, two orders at once, holds, deposits, margins, exceptions, agreements', async () => {
+  const Controls = require('../src/controls');
+  const run = Date.now();
+  const form = (path, body, cookie) => fetch(base + path, { method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(cookie ? { cookie } : {}) }, body: new URLSearchParams(body).toString() })
+    .then((r) => (r.status === 403 ? 'forbidden' : decodeURIComponent(r.headers.get('location') || '')));
+  const cust = Number((await form('/customers', { display_name: `Credit Roofing ${run}` })).split('/').pop());
+  const quote = async (items) => {
+    const res = await post('/orders', { customer_id: cust, need_by: '2030-01-01', job_name: 'Credit', sections: [{ area: 'roof', items }] });
+    return Number((await res.json()).redirect.split('/').pop());
+  };
+  const panel = async () => [{ product_id: await productId('PNL-SL-26'), pieces: 10, length_in: 120, width_in: 18, unit_price: 4, rib: 'flat' }];
+  const status = (id) => query('SELECT status FROM orders WHERE order_id = $1', [id]).then((r) => r.rows[0].status);
+  const total = (id) => query('SELECT grand_total FROM v_order_totals WHERE order_id = $1', [id]).then((r) => Number(r.rows[0].grand_total));
+  await query("UPDATE app_settings SET value = '' WHERE key = 'min_margin_pct'");
+  try {
+    // Credit terms are set with a reason and logged.
+    assert.match(await form(`/customers/${cust}/credit`, { credit_limit: '1500', reason: 'New account' }), /saved=1/);
+    const { rows: [lg] } = await query('SELECT after, reason FROM customer_credit_log WHERE customer_id = $1', [cust]);
+    assert.deepStrictEqual([Number(lg.after.credit_limit), lg.reason], [1500, 'New account']);
+    const sales = await signIn('sales');
+    assert.strictEqual(await form(`/customers/${cust}/credit`, { credit_limit: '99999', reason: 'x' }, sales), 'forbidden');
+
+    // No QuickBooks balance read yet: the limit can't be checked, so the order waits.
+    const a = await quote(await panel());
+    let to = await form(`/orders/${a}/status`, { status: 'confirmed' });
+    assert.match(to, /Not changed: Their QuickBooks balance hasn't been read/);
+    assert.strictEqual(await status(a), 'quote');
+    // Read too long ago: same.
+    await query("UPDATE customers SET qbo_balance = 200, qbo_balance_at = now() - interval '30 hours' WHERE customer_id = $1", [cust]);
+    assert.match(await form(`/orders/${a}/status`, { status: 'confirmed' }), /last read 30 hours ago/);
+    // Fresh: $200 owed, $1,500 limit, so $1,300 available.
+    await query('UPDATE customers SET qbo_balance_at = now() WHERE customer_id = $1', [cust]);
+    const b = await quote(await panel());
+    const t = await total(a);
+    assert.ok(t > 650 && t < 1300, `each order ${t} fits on its own, not both`);
+    // Two orders at once: only one gets the credit.
+    const both = await Promise.all([form(`/orders/${a}/status`, { status: 'confirmed' }), form(`/orders/${b}/status`, { status: 'confirmed' })]);
+    const went = [await status(a), await status(b)];
+    assert.deepStrictEqual(went.filter((s) => s === 'confirmed').length, 1, `one order only: ${both.join(' | ')}`);
+    assert.ok(both.some((l) => /more than their available credit/.test(l)));
+    const [taken, held] = went[0] === 'confirmed' ? [a, b] : [b, a];
+    let cr = await Controls.credit({ query }, cust, { orderId: held });
+    assert.deepStrictEqual([cr.balance, cr.commitments, cr.available, cr.over], [200, t, 1300 - t, true]);
+
+    // No double counting: a deposit invoiced before the balance was read is in the balance;
+    // one invoiced after isn't yet. An invoice made before the balance was read is in it.
+    await query(`UPDATE orders SET qbo_deposit_invoice_id = 'D1', deposit_invoice_amount = 100, deposit_invoiced_at = now() - interval '1 hour'
+      WHERE order_id = $1`, [taken]);
+    cr = await Controls.credit({ query }, cust, { orderId: held });
+    assert.strictEqual(cr.commitments, Math.round((t - 100) * 100) / 100);
+    await query("UPDATE orders SET deposit_invoiced_at = now() + interval '1 minute' WHERE order_id = $1", [taken]);
+    assert.strictEqual((await Controls.credit({ query }, cust, { orderId: held })).commitments, t);
+    await query(`UPDATE orders SET qbo_invoice_id = 'I1', qbo_invoiced_at = now() - interval '1 hour', status = 'ready', ready_at = now()
+      WHERE order_id = $1`, [taken]);
+    assert.strictEqual((await Controls.credit({ query }, cust, { orderId: held })).commitments, 0, 'in the QuickBooks balance');
+    await query("UPDATE orders SET qbo_invoiced_at = now() + interval '1 minute' WHERE order_id = $1", [taken]);
+    assert.strictEqual((await Controls.credit({ query }, cust, { orderId: held })).commitments, t, 'invoiced after the balance was read');
+    await query("UPDATE orders SET qbo_invoice_id = NULL, qbo_deposit_invoice_id = NULL, deposit_invoice_amount = NULL, status = 'confirmed', ready_at = NULL WHERE order_id = $1", [taken]);
+
+    // An exception: only someone with the credit permission, with a reason, at this total.
+    assert.strictEqual(await form(`/orders/${held}/exceptions`, { kind: 'credit_limit', reason: 'Paying today' }, sales), 'forbidden');
+    assert.match(await form(`/orders/${held}/exceptions`, { kind: 'credit_limit', reason: '' }), /Give a reason/);
+    assert.match(await form(`/orders/${held}/exceptions`, { kind: 'credit_limit', reason: 'Paying by check today' }), /Exception approved/);
+    let page = await (await fetch(`${base}/orders/${held}`)).text();
+    assert.match(page, /Over the credit limit<\/strong> approved by Test admin/);
+    // The order changes after: the exception no longer counts.
+    await query('UPDATE order_items SET unit_price = unit_price + 0.5 WHERE order_id = $1', [held]);
+    assert.match(await form(`/orders/${held}/status`, { status: 'confirmed' }), /more than their available credit/);
+    await query('UPDATE order_items SET unit_price = unit_price - 0.5 WHERE order_id = $1', [held]);
+    assert.match(await form(`/orders/${held}/status`, { status: 'confirmed' }), /^\/orders\/\d+$/);
+    assert.strictEqual(await status(held), 'confirmed');
+
+    // Credit hold: no work starts until an exception.
+    await form(`/customers/${cust}/credit`, { credit_limit: '1500', credit_hold: '1', credit_hold_reason: '90 days late', reason: 'Late payments' });
+    assert.match(await form(`/orders/${taken}/status`, { status: 'in_production' }), /is on credit hold \(90 days late\)/);
+    await form(`/orders/${taken}/exceptions`, { kind: 'credit_hold', reason: 'Owner OK’d this job' });
+    await form(`/orders/${taken}/status`, { status: 'in_production' });
+    assert.strictEqual(await status(taken), 'in_production');
+    await form(`/customers/${cust}/credit`, { credit_limit: '', reason: 'Paid up', deposit_required_pct: '50' });
+
+    // Deposit before work starts: taken with the order, paid by deposit received or a paid deposit invoice.
+    const d = await quote(await panel());
+    await form(`/orders/${d}/status`, { status: 'confirmed' });
+    assert.strictEqual(Number((await query('SELECT deposit_required_pct FROM orders WHERE order_id = $1', [d])).rows[0].deposit_required_pct), 50);
+    assert.match(await form(`/orders/${d}/status`, { status: 'in_production' }), /A 50% deposit .* is needed before work starts; \$0\.00 is paid/);
+    const td = await total(d);
+    await query(`UPDATE orders SET qbo_deposit_invoice_id = 'D2', deposit_invoice_amount = $2, deposit_balance = $2 WHERE order_id = $1`, [d, Math.round(td * 50) / 100]);
+    assert.match(await form(`/orders/${d}/status`, { status: 'in_production' }), /is needed before work starts/);
+    await query('UPDATE orders SET deposit_balance = 0, deposit_paid_at = now() WHERE order_id = $1', [d]);
+    await form(`/orders/${d}/status`, { status: 'in_production' });
+    assert.strictEqual(await status(d), 'in_production');
+    // Orders taken before the requirement keep going.
+    assert.strictEqual((await query('SELECT deposit_required_pct FROM orders WHERE order_id = $1', [taken])).rows[0].deposit_required_pct, null);
+    await addPhotos(taken);
+    await form(`/orders/${taken}/exceptions`, { kind: 'credit_hold', reason: 'x' });
+    await form(`/customers/${cust}/credit`, { reason: 'Off hold' });
+
+    // Margin: an item's cost against the minimum; costs only for those who may see them.
+    await query("UPDATE app_settings SET value = '20' WHERE key = 'min_margin_pct'");
+    const butyl = await productId('ACC-BUTYL');
+    await query('UPDATE products SET est_unit_cost = 9 WHERE product_id = $1', [butyl]);
+    const m = await quote([{ product_id: butyl, pieces: 10, unit_price: 10 }]);
+    assert.match(await form(`/orders/${m}/status`, { status: 'confirmed' }), /The margin is 10%, below the 20% minimum/);
+    page = await (await fetch(`${base}/orders/${m}`)).text();
+    assert.match(page, /Estimated cost and margin: <strong>10%<\/strong>/);
+    const salesPage = await (await fetch(`${base}/orders/${m}`, { headers: { cookie: sales } })).text();
+    assert.ok(!/Estimated cost/.test(salesPage), 'sales sees no costs');
+    assert.match(salesPage, /An Admin or Manager can approve an exception|Credit and margin/);
+    await form(`/orders/${m}/exceptions`, { kind: 'margin', reason: 'Matching a competitor' });
+    await form(`/orders/${m}/status`, { status: 'confirmed' });
+    const { rows: [snap] } = await query('SELECT est_cost, est_margin_pct FROM orders WHERE order_id = $1', [m]);
+    assert.deepStrictEqual([Number(snap.est_cost), Number(snap.est_margin_pct)], [90, 10]);
+    // A category minimum.
+    await form('/settings/margins', { min_margin_pct: '5', freight_pct: '0', credit_stale_hours: '24', floor_accessory: '15' });
+    const m2 = await quote([{ product_id: butyl, pieces: 10, unit_price: 10 }]);
+    assert.match(await form(`/orders/${m2}/status`, { status: 'confirmed' }), /accessory lines are at 10%, below their 15% minimum/);
+    await query('UPDATE products SET est_unit_cost = NULL WHERE product_id = $1', [butyl]);
+    await query("DELETE FROM category_rules WHERE category = 'accessory'");
+
+    // Pricing agreement: this customer's accessories at 10% off list, on new quote lines.
+    assert.match(await form(`/customers/${cust}/agreements`, { category: 'accessory', adjust_pct: '-10', note: '2027 deal' }), /saved=1/);
+    const CustomerTypes = require('../src/customer-types');
+    const pricing = await CustomerTypes.pricingFor(cust);
+    assert.strictEqual(CustomerTypes.pctFor(pricing, { id: butyl, category: 'accessory' }), -10);
+    assert.strictEqual(CustomerTypes.pctFor(pricing, { id: 1, category: 'panel' }), pricing.base);
+    assert.match(await (await fetch(`${base}/orders/new`)).text(), /"agreements":\[\{"product_id":null,"category":"accessory","pct":-10/);
+    const { rows: [ag] } = await query('SELECT agreement_id FROM pricing_agreements WHERE customer_id = $1', [cust]);
+    await form(`/customers/${cust}/agreements/${ag.agreement_id}/end`, {});
+    assert.strictEqual((await CustomerTypes.pricingFor(cust)).agreements.length, 0);
+    assert.match(await (await fetch(`${base}/customers/${cust}`)).text(), /2027 deal/);
+  } finally {
+    await query("UPDATE app_settings SET value = '20' WHERE key = 'min_margin_pct'");
+    await query("UPDATE customers SET credit_limit = NULL, credit_hold = false, deposit_required_pct = NULL WHERE customer_id = $1", [cust]);
+  }
+});
+
 test('deleting: quotes and cancelled orders, customers without orders; real orders stay', async () => {
   const form = (path, body = {}) => fetch(base + path, { method: 'POST', redirect: 'manual',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString() })

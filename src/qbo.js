@@ -857,6 +857,7 @@ async function pushInvoice(orderId, op = {}) {
     notePoResult(po, o.po_number, out.Invoice);
     const conn = await connection();
     await query(`UPDATE orders SET qbo_invoice_id = $1, qbo_doc_number = $2, qbo_sync_token = $3,
+        qbo_invoiced_at = CASE WHEN qbo_invoice_id IS NOT DISTINCT FROM $1 THEN COALESCE(qbo_invoiced_at, now()) ELSE now() END,
         qbo_sync_status = 'synced', qbo_synced_at = now(), qbo_last_error = NULL,
         invoice_balance = $6::numeric, invoice_paid_at = CASE WHEN $6::numeric <= 0 THEN COALESCE(invoice_paid_at, now()) END,
         status = CASE WHEN $4 AND status = 'completed' THEN 'invoiced'::order_status ELSE status END
@@ -885,6 +886,30 @@ async function voidInvoice(orderId) {
     { entity: 'Invoice', table: 'orders', id: o.order_id, op: 'void' });
   await query("UPDATE orders SET qbo_sync_status = 'voided', qbo_last_error = NULL, invoice_balance = 0 WHERE order_id = $1", [orderId]);
   return `Voided ${inv.DocNumber}`;
+}
+
+// Customers' open balances in QuickBooks (with their jobs), for credit limits (Tyler 2026-12-22).
+async function refreshBalances(customerIds) {
+  const { rows } = await query('SELECT customer_id, qbo_customer_id FROM customers WHERE customer_id = ANY($1) AND qbo_customer_id IS NOT NULL', [customerIds]);
+  let n = 0;
+  for (let i = 0; i < rows.length; i += 30) {
+    const batch = rows.slice(i, i + 30);
+    const ids = batch.map((r) => quote(r.qbo_customer_id)).join(', ');
+    const found = (await select(`select Id, Balance, BalanceWithJobs from Customer where Id in (${ids}) maxresults 30`)).Customer || [];
+    for (const c of found) {
+      const r = batch.find((x) => String(x.qbo_customer_id) === String(c.Id));
+      const bal = Number(c.BalanceWithJobs ?? c.Balance);
+      if (!r || !Number.isFinite(bal)) continue;
+      await query('UPDATE customers SET qbo_balance = $1, qbo_balance_at = now() WHERE customer_id = $2', [bal, r.customer_id]);
+      n += 1;
+    }
+  }
+  return n;
+}
+async function refreshCreditBalances() {
+  const { rows } = await query(`SELECT customer_id FROM customers WHERE active AND qbo_customer_id IS NOT NULL
+    AND (credit_limit IS NOT NULL OR credit_hold) ORDER BY qbo_balance_at NULLS FIRST LIMIT 300`);
+  if (rows.length) await refreshBalances(rows.map((r) => r.customer_id));
 }
 
 // Invoices by a query (the check page compares them with the CRM).
@@ -1183,6 +1208,7 @@ function startChecks() {
   const tick = () => whenConnected(async () => {
     await checkCustomers(); await checkEstimates(); await checkDeposits(); await checkInvoicesPaid();
     await Queue.reconcile().catch((err) => console.error('QuickBooks check:', err.message));
+    await refreshCreditBalances().catch((err) => console.error('QuickBooks balances:', err.message));
   }).catch(() => {});
   setTimeout(tick, 30 * 1000).unref();
   setInterval(tick, CHECK_EVERY_MS).unref();
@@ -1190,7 +1216,7 @@ function startChecks() {
 
 module.exports = {
   io, config, configured, redirectUri, connection, connected, later, idle, idleChain,
-  productItem, customerChanged, orderCompleted, invoiceNeeded, newNumber, sendDeposit, voidInvoice, voidOrderInvoice, selectInvoices, pushDeposit, checkDeposits, checkInvoicesPaid, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
+  productItem, customerChanged, orderCompleted, invoiceNeeded, newNumber, sendDeposit, voidInvoice, voidOrderInvoice, selectInvoices, refreshBalances, refreshCreditBalances, pushDeposit, checkDeposits, checkInvoicesPaid, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
   checkCustomers, checkEstimates, pullEstimate, pullEstimateById, pullEstimateByNumber, syncAllCustomers, connectUrl, finishConnect, disconnect, handleWebhook, startChecks,
   QboError, API_BASE, poField, poStatus: () => poInfo, resetPoField: () => { poCache = null; },
 };

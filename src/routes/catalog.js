@@ -47,6 +47,8 @@ router.get('/products', need('prices'), async (req, res) => {
       ${can('screws') ? html`<a class="btn" href="/admin/screws">Screws and clips</a>` : ''}
       ${edit ? html`<a class="btn primary" href="/admin/products/new?back=products">+ Add product</a>` : ''}</div>
     ${req.query.saved === 'premiums' ? html`<div class="notice">Customer premiums saved. New quote lines use them.</div>` : ''}
+    ${req.query.saved === 'margins' ? html`<div class="notice">Costs and margins saved.</div>` : ''}
+    ${await require('./controls').settingsSection()}
     <details class="card" ${req.query.saved === 'premiums' ? 'open' : ''}>
       <summary><strong>Customer type premiums</strong> <span class="muted small">${CustomerTypes.TYPES.filter((t) => premiums[t])
     .map((t) => `${CustomerTypes.TYPE_LABEL[t]} ${premiums[t] > 0 ? '+' : ''}${premiums[t]}%`).join(' · ') || 'none set: everyone pays list price'}</span></summary>

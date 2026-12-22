@@ -118,21 +118,31 @@
   }
 
   // The customer's type premium (Price list page): a percent on list prices (Tyler 2026-11-11).
-  function premiumPct(customerId = state.header.customer_id) {
+  // A pricing agreement for this item, or its category, replaces the premium (Tyler 2026-12-22).
+  function premiumPct(customerId = state.header.customer_id, product = null) {
     const c = customers.find((x) => x.id === Number(customerId));
-    return c ? Number(c.premium) || 0 : 0;
+    if (!c) return 0;
+    const deals = c.agreements || [];
+    if (product) {
+      const own = deals.find((a) => a.product_id && Number(a.product_id) === Number(product.id));
+      if (own) return Number(own.pct) || 0;
+      const cat = deals.find((a) => a.category && a.category === product.category);
+      if (cat) return Number(cat.pct) || 0;
+    }
+    return Number(c.premium) || 0;
   }
   const withPremium = (price, pct) => (price === '' || price === null || price === undefined ? price
     : Math.round(Number(price) * (1 + (Number(pct) || 0) / 100) * 100) / 100);
   // Products and screw rules with the premium in their prices, for the figured screws and closures.
-  let pricedCache = { pct: null };
+  let pricedCache = { key: null };
   function priced() {
-    const pct = premiumPct();
-    if (pricedCache.pct !== pct) {
+    const key = String(state.header.customer_id || '');
+    if (pricedCache.key !== key) {
+      const pctOf = (id) => premiumPct(undefined, productById.get(Number(id)) || null);
       pricedCache = {
-        pct,
-        products: pct ? new Map([...productById].map(([k, p]) => [k, { ...p, price: withPremium(p.price, pct) }])) : productById,
-        rules: pct ? screwRules.map((r) => ({ ...r, price: withPremium(r.price, pct) })) : screwRules,
+        key,
+        products: new Map([...productById].map(([k, p]) => [k, { ...p, price: withPremium(p.price, pctOf(k)) }])),
+        rules: screwRules.map((r) => ({ ...r, price: withPremium(r.price, pctOf(r.product_id)) })),
       };
     }
     return pricedCache;
@@ -140,7 +150,7 @@
 
   // Price of one piece: list price with the color premium and the customer's premium; trim
   // at its flat width (26 ga $3.40 per flat inch; see public/trim-price.js).
-  function listPrice(product, colorId, width, pct = premiumPct()) {
+  function listPrice(product, colorId, width, pct = premiumPct(undefined, product)) {
     // A flat sheet's price comes from its color and gauge (finish included), not a premium.
     const flat = product && product.category === 'flat_sheet' && colorId && colorById.get(colorId)
       && colorById.get(colorId).flat && colorById.get(colorId).flat[Number(product.gauge)];
@@ -149,7 +159,7 @@
     const price = window.TrimPrice.piecePrice(product, width, up);
     return price === null ? '' : withPremium(price, pct).toFixed(2);
   }
-  let customerPct = premiumPct();
+  let pricedFor = state.header.customer_id;
 
   // Mirrors order_items.billable_qty in the database.
   function compute(row) {
@@ -1017,18 +1027,15 @@
         state.header.tax_exempt = !!c.tax_exempt;
         state.header.customer_login_id = '';
         // A different premium: lines still at the old list price move to the new one.
-        const pct = premiumPct();
-        if (pct !== customerPct) {
-          for (const sec of state.sections) {
-            for (const row of sec.items) {
-              const p = productById.get(Number(row.product_id));
-              if (!p || row.unit_price === '') continue;
-              const before = listPrice(p, Number(row.color_id), row.width_in, customerPct);
-              if (before !== '' && Number(before) === Number(row.unit_price)) row.unit_price = listPrice(p, Number(row.color_id), row.width_in, pct);
-            }
+        for (const sec of state.sections) {
+          for (const row of sec.items) {
+            const p = productById.get(Number(row.product_id));
+            if (!p || row.unit_price === '') continue;
+            const before = listPrice(p, Number(row.color_id), row.width_in, premiumPct(pricedFor, p));
+            if (before !== '' && Number(before) === Number(row.unit_price)) row.unit_price = listPrice(p, Number(row.color_id), row.width_in);
           }
-          customerPct = pct;
         }
+        pricedFor = state.header.customer_id;
         render();
         return;
       }

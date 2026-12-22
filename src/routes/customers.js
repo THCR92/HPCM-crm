@@ -364,6 +364,7 @@ router.get('/:id(\\d+)', async (req, res) => {
       ${await qboRow(c)}
     </dl></div>
     ${await portalCard(c, req)}
+    ${await require('./controls').customerSection(c, req)}
     <h2>Orders</h2>
     <table class="list">
       <thead><tr><th>Order #</th><th>Job</th><th>PO</th><th>Status</th><th>Date</th><th>Need by</th>${prices ? html`<th class="num">Total</th>` : ''}</tr></thead>

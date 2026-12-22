@@ -2,7 +2,7 @@
 const { query, tx } = require('../db');
 const GaugeFamily = require('../gauge-family');
 const { html, layout, money, num } = require('../html');
-const { need } = require('../auth');
+const { need, can } = require('../auth');
 const mail = require('../mail');
 
 const router = require('../async-router')();
@@ -231,6 +231,9 @@ async function productForm(res, p, error, back) {
       <label>Flat width (inches of coil)<input name="girth_in" type="number" step="0.125" min="0" value="${p.girth_in ?? ''}"></label>
       <label>Trim: price per inch of flat width ($)<input name="price_per_flat_in" type="number" step="0.01" min="0"
         value="${p.price_per_flat_in ?? ''}" placeholder="${isNew ? '26 ga trim: 3.40 if blank' : 'blank = list price per piece'}"></label>
+      ${can('costs') ? html`<label>Estimated cost per ${p.pricing_unit === 'sqft' ? 'sq ft' : p.pricing_unit === 'lf' ? 'linear foot' : 'piece'}, landed ($)
+        <input name="est_unit_cost" type="number" step="0.0001" min="0" value="${p.est_unit_cost ?? ''}"
+          placeholder="for margins; coil items use coil cost"></label>` : ''}
       <label>Roof pitch on each line<select name="needs_pitch">
         ${[[0, 'Not needed'], [1, 'Needs the roof pitch (e.g. 4:12)'], [2, 'Needs two pitches (e.g. 4:12 to 1:12)']]
     .map(([v, l]) => opt(v, p.needs_pitch || 0, l))}</select></label>
@@ -354,6 +357,9 @@ router.post('/admin/products/:id(\\d+)', need('catalog'), async (req, res) => {
   try {
     await query(`UPDATE products SET ${COLS.map((c, i) => `${c} = $${i + 1}`).join(', ')}, active = $${COLS.length + 1}
       WHERE product_id = $${COLS.length + 2}`, [...COLS.map((c) => p[c]), p.active, p.product_id]);
+    // Estimated cost, for margins (Tyler 2026-12-22): only people who see costs set it.
+    const cost = optNum(req.body.est_unit_cost);
+    if (can('costs') && (cost === null || cost >= 0)) await query('UPDATE products SET est_unit_cost = $2 WHERE product_id = $1', [p.product_id, cost]);
   } catch (err) {
     const msg = dbProblem(err);
     if (!msg) throw err;

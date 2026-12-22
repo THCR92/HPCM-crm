@@ -579,19 +579,34 @@ router.post('/portal/orders/:id(\\d+)/place', signedIn, async (req, res) => {
   const who = `${l.full_name} (${l.email})`;
   const note = String(b.note || '').trim().slice(0, 2000) || null;
   const po = String(b.po_number || '').trim().slice(0, 100) || null;
-  const { rowCount } = await query(`
-    UPDATE orders o SET status = 'confirmed', need_by = $3, ordered_on = (now() AT TIME ZONE 'America/Denver')::date,
-           approved_by = $4, updated_by = $4, placed_in_portal = true, staff_seen_at = NULL,
-           po_number = COALESCE($5, po_number), customer_decision_note = COALESCE($6, customer_decision_note)
-    WHERE o.order_id = $2 AND ${visible(l)} AND o.status = 'quote' AND o.customer_decision = 'approved'`,
-  [l.customer_id, id, needBy, who, po, note]);
-  if (!rowCount) return back('This quote changed while you were looking at it. Check it and try again.');
-  // Rev 1: the frozen copy of what they ordered (Tyler 2026-12-22).
-  await tx(async (db) => {
-    await Revisions.approvalRevision(db, id, who);
-    await require('../reservations').sync(db, id, who, 'Reserved when ordered');
-    await require('../work-orders').sync(db, id, who);
-  });
+  const Controls = require('../controls');
+  await Controls.freshen(id);
+  let placed = false;
+  try {
+    await tx(async (db) => {
+      // Credit hold, credit limit and margin (Tyler 2026-12-22), with the customer locked.
+      await Controls.gate(db, id, 'order');
+      const { rowCount } = await db.query(`
+        UPDATE orders o SET status = 'confirmed', need_by = $3, ordered_on = (now() AT TIME ZONE 'America/Denver')::date,
+               approved_by = $4, updated_by = $4, placed_in_portal = true, staff_seen_at = NULL,
+               po_number = COALESCE($5, po_number), customer_decision_note = COALESCE($6, customer_decision_note)
+        WHERE o.order_id = $2 AND ${visible(l)} AND o.status = 'quote' AND o.customer_decision = 'approved'`,
+      [l.customer_id, id, needBy, who, po, note]);
+      if (!rowCount) return;
+      // Rev 1: the frozen copy of what they ordered (Tyler 2026-12-22).
+      await Revisions.approvalRevision(db, id, who);
+      await require('../reservations').sync(db, id, who, 'Reserved when ordered');
+      await require('../work-orders').sync(db, id, who);
+      placed = true;
+    });
+  } catch (err) {
+    if (!(err instanceof Controls.ControlsError)) throw err;
+    // The office sees it on Waiting on you, with what needs looking at; the customer isn't told the details.
+    await query(`UPDATE orders SET staff_seen_at = NULL, internal_notes = concat_ws(E'\n', internal_notes, $2::text) WHERE order_id = $1`,
+      [id, `${new Date().toLocaleDateString('en-US', { timeZone: 'America/Denver' })}: ${who} tried to place this order, held for review: ${err.message}`]);
+    return back(`We need to look at this order before it goes ahead. We've let our office know; call us at ${SHOP_PHONE} if you need it sooner.`);
+  }
+  if (!placed) return back('This quote changed while you were looking at it. Check it and try again.');
   notices.orderPlaced(id);
   back();
 });
@@ -859,7 +874,8 @@ router.get('/portal/orders/:id(\\d+)/again', signedIn, async (req, res) => {
       const p = catalog.products.find((x) => x.id === i.product_id);
       const c = catalog.colors.find((x) => x.id === i.color_id);
       const cust = catalog.customers[0];
-      i.unit_price = CustomerTypes.withPremium(TrimPrice.piecePrice(p, i.width_in, c ? c.upcharge : 0), cust ? cust.premium : 0).toFixed(2);
+      const pct = cust ? CustomerTypes.pctFor({ base: Number(cust.premium) || 0, agreements: cust.agreements || [] }, p || {}) : 0;
+      i.unit_price = CustomerTypes.withPremium(TrimPrice.piecePrice(p, i.width_in, c ? c.upcharge : 0), pct).toFixed(2);
     }
   }
   res.send(formPage(l, { title: `New quote (from ${o.order_number})`, order, catalog, action: '/portal/quotes' }));
@@ -888,7 +904,7 @@ async function savePortalQuote(l, existing, body, keys = null) {
   const priceOf = new Map(prices.map((p) => [p.product_id, p]));
   const { rows: colors } = await query('SELECT color_id, upcharge_pct FROM v_colors');
   const upOf = new Map(colors.map((c) => [c.color_id, Number(c.upcharge_pct) || 0]));
-  const pct = await CustomerTypes.premiumFor(l.customer_id);
+  const pricing = await CustomerTypes.pricingFor(l.customer_id);
   const kept = new Map((existing ? existing.sections.flatMap((sec) => sec.items) : []).map((i) => [i.order_item_id, i]));
   const sections = (Array.isArray(body.sections) ? body.sections : []).map((sec) => ({
     ...sec,
@@ -903,6 +919,7 @@ async function savePortalQuote(l, existing, body, keys = null) {
         && (!p || (p.unit !== 'each' && !(Number(p.coil_extra) > 0)) || Number(before.width_in || 0) === Number(it.width_in || 0));
       // A flat sheet's price comes from its color and gauge (finish included), not a premium.
       const flat = p && p.category === 'flat_sheet' ? flatOf.get(`${Number(it.color_id)}:${p.gauge}`) : undefined;
+      const pct = p ? CustomerTypes.pctFor(pricing, p) : 0;
       const list = !p ? null : flat !== undefined ? CustomerTypes.withPremium(flat, pct)
         : CustomerTypes.withPremium(TrimPrice.piecePrice({ ...p, price: p.unit_price }, it.width_in, upOf.get(Number(it.color_id))), pct);
       return { ...it, order_item_id: before ? before.order_item_id : null, unit_price: same ? before.unit_price : list };

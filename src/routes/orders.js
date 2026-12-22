@@ -10,6 +10,7 @@ const { syncOrderSupplies } = require('../supplies');
 const MaterialOrders = require('../material-orders');
 const Reservations = require('../reservations');
 const WorkOrders = require('../work-orders');
+const Controls = require('../controls');
 const TrimPrice = require('../../public/trim-price');
 const CoilNeed = require('../../public/coil-need');
 const qbo = require('../qbo');
@@ -37,6 +38,8 @@ const CORRECTABLE = ['completed', 'invoiced'];
 // Statuses a person can pick. "invoiced" is set when the order goes to QuickBooks.
 const SETTABLE = ['quote', 'confirmed', 'in_production', 'ready', 'completed', 'cancelled'];
 const APPROVED = ['confirmed', 'in_production', 'ready', 'completed'];
+// Work starting or going out: credit hold and the deposit are checked (Tyler 2026-12-22).
+const PRODUCE = ['in_production', 'ready', 'completed'];
 const AREAS = ['roof', 'wall', 'trim', 'other'];
 
 const Waiting = require('../waiting');
@@ -151,6 +154,9 @@ async function loadCatalog() {
   const { rows: customers } = await query(`
     SELECT c.customer_id AS id, c.display_name AS name, c.phone, c.email, c.default_fulfillment, c.tax_exempt,
            COALESCE(c.premium_pct, tp.premium_pct, 0) AS premium,
+           -- Pricing agreements in force (Tyler 2026-12-22): replace the premium on their lines.
+           (SELECT json_agg(json_build_object('product_id', a.product_id, 'category', a.category, 'pct', a.adjust_pct))
+              FROM pricing_agreements a WHERE a.customer_id = c.customer_id AND ${CustomerTypes.AGREEMENT_ACTIVE}) AS agreements,
            -- Portal logins, for "Who it's for" on the quote form.
            (SELECT json_agg(json_build_object('id', l.login_id, 'name', l.full_name, 'sees_all', l.sees_all) ORDER BY l.full_name)
               FROM customer_logins l WHERE l.customer_id = c.customer_id AND l.active) AS logins,
@@ -451,8 +457,8 @@ async function saveOrder(orderId, body, {
            pp.closure_product_id AS closure_id, pp.outer_closure_product_id AS outer_closure_id, pp.vented_closure_product_id AS vented_closure_id, cp.unit_price AS price
     FROM products p LEFT JOIN panel_profiles pp USING (profile_id) LEFT JOIN v_current_prices cp USING (product_id)`);
   // Figured screws and closures carry the customer's type premium, like the other lines.
-  const pct = await CustomerTypes.premiumFor(header.customer_id);
-  if (pct) for (const p of prodRows) p.price = CustomerTypes.withPremium(p.price, pct);
+  const pricing = await CustomerTypes.pricingFor(header.customer_id);
+  for (const p of prodRows) p.price = CustomerTypes.withPremium(p.price, CustomerTypes.pctFor(pricing, p));
   const productsById = new Map(prodRows.map((p) => [p.id, p]));
   // "Who it's for" must be one of this customer's logins.
   if (header.customer_login_id) {
@@ -882,7 +888,16 @@ router.post('/:id(\\d+)/status', async (req, res) => {
   // Why a quote was lost, for the Reports page.
   const lostReason = cur.status === 'quote' && status === 'cancelled' && LOST_REASONS[req.body.lost_reason]
     ? req.body.lost_reason : null;
+  // Credit and margin (Tyler 2026-12-22): checked when a quote becomes an order, and credit hold
+  // and the deposit before work starts or it goes out. Inside the transaction, with the customer
+  // locked, so two orders at once can't both use the same credit.
+  const stages = [];
+  if (cur.status === 'quote' && APPROVED.includes(status)) stages.push('order');
+  if (PRODUCE.includes(status)) stages.push('produce');
+  if (stages.includes('order')) await Controls.freshen(Number(req.params.id));
+  try {
   await tx(async (db) => {
+    for (const stage of stages) await Controls.gate(db, Number(req.params.id), stage);
     await db.query(`
       UPDATE orders SET status = $1::order_status,
              need_by = COALESCE($3::date, need_by),
@@ -923,6 +938,11 @@ router.post('/:id(\\d+)/status', async (req, res) => {
     }
     if (status === 'cancelled' || status === 'quote') await require('../qbo-queue').cancelForOrder(db, Number(req.params.id), `Order ${status === 'quote' ? 'sent back to a quote' : 'cancelled'}`);
   });
+  } catch (err) {
+    if (!(err instanceof Controls.ControlsError)) throw err;
+    return res.redirect(`${back}?status_error=${encodeURIComponent(`Not changed: ${err.message} ${can('credit')
+      ? 'You can approve an exception under Credit and margin.' : 'An Admin or Manager can approve an exception.'}`)}#controls`);
+  }
   if (status === 'ready' || status === 'completed') require('../qbo-queue').kick();
   if (status === 'ready' && cur.status !== 'ready') notices.orderReady(Number(req.params.id));
   res.redirect(back);
@@ -1567,6 +1587,7 @@ router.get('/:id(\\d+)', async (req, res) => {
     ${drawingsSection(o)}
     ${rentals}
     ${material}
+    ${await require('./controls').orderSection(o)}
     ${await require('./work-orders').orderSection(o)}
     ${production}
     ${await historySection(o)}`,

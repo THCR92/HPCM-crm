@@ -326,6 +326,7 @@ router.get('/work-centers', managerOnly, async (req, res) => {
     <label>Tooling<input name="tooling" value="${c.tooling || ''}"></label>
     <label>Kind<select name="kind">${[['machine', 'Machine'], ['bench', 'Bench'], ['warehouse', 'Warehouse']].map(([v, l]) => html`<option value="${v}" ${c.kind === v ? 'selected' : ''}>${l}</option>`)}</select></label>
     <label>Order<input name="sort_order" type="number" value="${c.sort_order ?? 80}"></label>
+    ${can('costs') ? html`<label>Shop cost per foot of coil run ($, for margins)<input name="cost_per_lf" type="number" step="0.0001" min="0" value="${c.cost_per_lf ?? ''}"></label>` : ''}
     <label class="check"><input type="checkbox" name="uses_coil" value="1" ${c.uses_coil !== false ? 'checked' : ''}> Cuts from coil</label>
     <label class="check"><input type="checkbox" name="active" value="1" ${c.active !== false ? 'checked' : ''}> In use</label>
     <div class="span2 actions"><button class="btn primary">${c.work_center_id ? 'Save' : 'Add work center'}</button></div></form>`;
@@ -359,7 +360,12 @@ const centerSave = async (req, res, id) => {
   const c = centerBody(req.body);
   if (!c.name || !c.code) return res.redirect(`/work-centers?error=${encodeURIComponent('A name and a short code are needed.')}`);
   try {
+    // The shop's cost per foot, for estimated margins (Tyler 2026-12-22): only people who see costs.
+    const cpl = String(req.body.cost_per_lf ?? '').trim() === '' ? null : Number(req.body.cost_per_lf);
+    const setCost = (wid) => (can('costs') && (cpl === null || cpl >= 0)
+      ? query('UPDATE work_centers SET cost_per_lf = $2 WHERE work_center_id = $1', [wid, cpl]) : null);
     if (id) {
+      await setCost(id);
       await query(`UPDATE work_centers SET name = $2, code = $3, machine = $4, tooling = $5, kind = $6, sort_order = $7, uses_coil = $8, active = $9
         WHERE work_center_id = $1`, [id, c.name, c.code, c.machine, c.tooling, c.kind, c.sort_order, c.uses_coil, c.active]);
     } else {

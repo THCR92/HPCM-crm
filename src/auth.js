@@ -32,11 +32,13 @@ const PERMISSIONS = {
   reports: 'See the Reports page (sales, customers, colors, production)',
   portal: 'Turn the customer portal on for customers, invite their logins and choose which prices they see',
   quality: 'Pass or fail work orders at quality control',
+  costs: 'See estimated costs and margins',
+  credit: 'Set credit limits, holds, deposits and pricing agreements, and approve credit or margin exceptions',
 };
 
 const ROLE_DEFAULTS = {
   admin: Object.keys(PERMISSIONS),
-  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality'],
+  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality', 'costs', 'credit'],
   sales: ['prices', 'quotes', 'approve', 'customers', 'drawings'],
   production: ['drawings', 'production', 'inventory'],
 };

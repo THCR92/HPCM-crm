@@ -526,7 +526,11 @@ router.post('/orders/:id(\\d+)/handoff', async (req, res) => {
   }
   const method = req.body.method === 'delivery' ? 'delivery' : 'pickup';
   const clean = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const Controls = require('../controls');
+  try {
   await tx(async (db) => {
+    // Not out the door on credit hold or without the deposit (Tyler 2026-12-22).
+    await Controls.gate(db, orderId, 'produce');
     await db.query(`UPDATE orders SET status = 'completed', completed_at = COALESCE(completed_at, now()),
         completed_by = COALESCE(completed_by, $2), handed_off_at = now(), handed_off_by = $2, handoff_method = $3,
         received_by = $4, handoff_note = $5, updated_by = $2,
@@ -536,6 +540,10 @@ router.post('/orders/:id(\\d+)/handoff', async (req, res) => {
     // Saved with the handoff, so the invoice update can't be lost (Tyler 2026-12-22).
     await qbo.invoiceNeeded(db, orderId, { reason: 'Picked up or delivered', by: userName() });
   });
+  } catch (err) {
+    if (err instanceof Controls.ControlsError) return back(`${err.message} An Admin or Manager can approve an exception on the order page.`);
+    throw err;
+  }
   require('../qbo-queue').kick();
   res.redirect(`/orders/${orderId}`);
 });
