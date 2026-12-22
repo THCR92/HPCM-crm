@@ -44,6 +44,7 @@ app.use('/', require('./routes/catalog'));
 app.use('/', require('./routes/inventory'));
 app.use('/', require('./routes/flatsheets'));
 app.use('/', require('./routes/shop'));
+app.use('/', require('./routes/work-orders'));
 
 app.use((req, res) => res.status(404).send('Page not found'));
 // eslint-disable-next-line no-unused-vars
@@ -78,6 +79,8 @@ if (require.main === module) {
   setTimeout(() => require('./revisions').backfillAll().catch((err) => console.error('Revisions:', err.message)), 8000).unref();
   // Coil reservations for orders already in production (Tyler 2026-12-22).
   setTimeout(() => require('./reservations').backfillAll().catch((err) => console.error('Reservations:', err.message)), 12000).unref();
+  // Work orders for orders already in production (Tyler 2026-12-22).
+  setTimeout(() => require('./work-orders').backfillAll().catch((err) => console.error('Work orders:', err.message)), 16000).unref();
 }
 
 module.exports = app;

@@ -9,6 +9,7 @@ const { RUNNABLE, footage, runError } = require('../production');
 const { syncOrderSupplies } = require('../supplies');
 const MaterialOrders = require('../material-orders');
 const Reservations = require('../reservations');
+const WorkOrders = require('../work-orders');
 const TrimPrice = require('../../public/trim-price');
 const CoilNeed = require('../../public/coil-need');
 const qbo = require('../qbo');
@@ -865,6 +866,14 @@ router.post('/:id(\\d+)/status', async (req, res) => {
     const open = await ChangeOrders.openFor(Number(req.params.id));
     if (open) return res.redirect(`${back}?status_error=${encodeURIComponent(`Change order CO-${open.co_no} is waiting (${ChangeOrders.stage(open).toLowerCase()}). Approve or withdraw it first.`)}#change-order`);
   }
+  // A work order that was started has to pass quality control first (Tyler 2026-12-22).
+  if (['ready', 'completed'].includes(status)) {
+    const { rows: open } = await query(`SELECT w.seq, w.status FROM work_orders w WHERE w.order_id = $1 AND w.status = ANY($2) ORDER BY w.seq`,
+      [Number(req.params.id), WorkOrders.STARTED]);
+    if (open.length) {
+      return res.redirect(`${back}?status_error=${encodeURIComponent(`Work order ${open.map((w) => `W${w.seq} (${WorkOrders.STATUS_LABEL[w.status].toLowerCase()})`).join(', ')} has to pass QC first.`)}#work-orders`);
+    }
+  }
   // Ready (or completed without going through Ready) needs a length check photo of every line.
   if (status === 'ready' || (status === 'completed' && !['ready', 'completed'].includes(cur.status))) {
     const missing = await proof.blockingPhotos(Number(req.params.id));
@@ -904,6 +913,8 @@ router.post('/:id(\\d+)/status', async (req, res) => {
     }
     // Coil: reserved when it's ordered, let go when it's cancelled or finished (Tyler 2026-12-22).
     await Reservations.sync(db, Number(req.params.id), userName(), cur.status === 'quote' && APPROVED.includes(status) ? 'Reserved when ordered' : null);
+    // Work orders for each work center (Tyler 2026-12-22).
+    await WorkOrders.sync(db, Number(req.params.id), userName());
   });
   // The QuickBooks invoice is made when the order is Ready (Tyler 2026-11-16), and sent again
   // when it's completed so it has any changes and the order reads Invoiced.
@@ -1411,6 +1422,10 @@ router.get('/:id(\\d+)', async (req, res) => {
   };
   const production = await productionSection(o, req);
   const material = await materialSection(o, req);
+  // Work orders for orders from before they started (Tyler 2026-12-22).
+  if (['confirmed', 'in_production', 'ready'].includes(o.status) && !(await query('SELECT 1 FROM work_orders WHERE order_id = $1 LIMIT 1', [o.order_id])).rows.length) {
+    await tx((db) => WorkOrders.sync(db, o.order_id, 'CRM'));
+  }
   const rentals = await rentalsSection(o, req);
   const docName = o.status === 'quote' ? 'Quote' : 'Order';
 
@@ -1547,6 +1562,7 @@ router.get('/:id(\\d+)', async (req, res) => {
     ${drawingsSection(o)}
     ${rentals}
     ${material}
+    ${await require('./work-orders').orderSection(o)}
     ${production}
     ${await historySection(o)}`,
     scripts: ['/production.js', '/attachments.js', '/photos.js', '/vendor/pdfjs/pdf.min.js', '/line-pdfs.js'],
@@ -2143,7 +2159,8 @@ async function productionSection(o, req) {
       <label>Coil feet used<input name="lf_used" type="number" step="0.1" min="0"></label>
       <label>Of that, scrap (LF)<input name="scrap_lf" type="number" step="0.1" min="0" placeholder="0"></label>
       <label>By<input name="operator" value="${userName()}"></label>
-      <label class="check run-confirm" hidden><input type="checkbox" name="confirm" value="1"> Use this coil anyway</label>
+      ${canApproveChange() ? html`<label class="span2 run-confirm" hidden>OK a coil that doesn't match (Admin/Manager, recorded)<input name="override_reason" placeholder="Why this coil is OK"></label>` : ''}
+      <label>Scrap reason<select name="scrap_reason"><option value="">Pick if there's scrap…</option>${(await query('SELECT code, label FROM scrap_reasons WHERE active ORDER BY sort_order')).rows.map((r) => html`<option value="${r.code}">${r.label}</option>`)}</select></label>
       <label class="check span2"><input type="checkbox" name="use_reserved" value="1"> Cut into coil reserved for other orders (they reserve from other coils)</label>
       ${o.held && o.held.size ? html`<label class="check span2"><input type="checkbox" name="held_ok" value="1"> Cut a line on hold anyway (a change to it is waiting)</label>` : ''}
       <div class="span2 actions"><button class="btn primary">Log run</button></div>
@@ -2200,7 +2217,9 @@ router.post('/:id(\\d+)/lines/:line(\\d+)/done', async (req, res) => {
 router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
   const orderId = Number(req.params.id);
   const b = req.body;
-  const back = (msg) => res.redirect(`/orders/${orderId}?error=${encodeURIComponent(msg)}#production`);
+  // From a work order page: back there (Tyler 2026-12-22).
+  const woBack = Number(b.work_order_id) ? `/work-orders/${Number(b.work_order_id)}` : null;
+  const back = (msg) => res.redirect(woBack ? `${woBack}?error=${encodeURIComponent(msg)}#runs` : `/orders/${orderId}?error=${encodeURIComponent(msg)}#production`);
   const { rows: [line] } = await query(`
     SELECT oi.*, p.category, p.gauge_id AS product_gauge_id, p.girth_in AS product_girth_in,
            p.flat_extra_in AS product_flat_extra, o.status, o.order_number, col.label AS color_label
@@ -2218,16 +2237,22 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
   len = len || line.length_in;
   if (!(len > 0)) return back('Enter the length that was cut.');
 
-  // The same color name from another supplier, or another gauge, doesn't match.
-  const problems = [];
-  if (line.color_id && coil.color_id !== line.color_id) {
-    problems.push(`the coil is ${coil.color_label} but the line is ${line.color_label}`);
-  }
-  if (line.product_gauge_id && coil.gauge_id !== line.product_gauge_id) {
-    problems.push(`the coil is ${coil.gauge} ga but the product is a different gauge`);
-  }
-  if (problems.length && b.confirm !== '1') {
-    return back(`Check the coil: ${problems.join(', and ')}. Tick "Use this coil anyway" if that's right.`);
+  // The line's work order: open, not on hold (Tyler 2026-12-22).
+  const wo = await WorkOrders.forLine({ query }, line.order_item_id);
+  if (wo && wo.status === 'on_hold') return back(`Work order W${wo.seq} is on hold: ${wo.hold_reason}`);
+  if (wo && ['qc', 'done'].includes(wo.status) && b.after_qc !== '1') return back(`Work order W${wo.seq} is ${wo.status === 'qc' ? 'waiting for QC' : 'done'}. Send it back from QC first.`);
+  // The same color name from another supplier, another gauge, coil width or base metal doesn't
+  // match. Using it anyway needs an Admin or Manager's OK, with a reason, recorded (Tyler 2026-12-22).
+  const problems = await WorkOrders.mismatch({ query }, line.order_item_id, coil.coil_id);
+  let overrideId = null;
+  if (problems.length) {
+    const { rows: [ok] } = await query('SELECT override_id FROM material_overrides WHERE order_item_id = $1 AND coil_id = $2', [line.order_item_id, coil.coil_id]);
+    if (ok) overrideId = ok.override_id;
+    else if (!canApproveChange()) {
+      return back(`Check the coil: ${problems.join(', and ')}. An Admin or Manager has to OK this coil for the line (with a reason) before it can be used.`);
+    } else if (!String(b.override_reason || '').trim()) {
+      return back(`Check the coil: ${problems.join(', and ')}. To use it anyway, give a reason under "OK a coil that doesn't match".`);
+    }
   }
   // A line a waiting change order touches is on hold (Tyler 2026-12-22).
   if ((await ChangeOrders.heldLines(orderId)).has(Number(line.order_item_id)) && b.held_ok !== '1') {
@@ -2257,16 +2282,26 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
       if (used > free + 0.05 && Number(f.others) > 0 && b.use_reserved !== '1') {
         throw new Promised(`Only ${Math.max(0, Math.round(free * 10) / 10)} LF of coil ${coil.coil_tag} is free: ${Math.round(Number(f.others) * 10) / 10} LF is reserved for ${f.whose}. Pick another coil, or tick "Cut into coil reserved for other orders" (they'll reserve from other coils).`);
       }
+      if (problems.length && !overrideId) {
+        overrideId = (await WorkOrders.override(db, { orderItemId: line.order_item_id, coilId: coil.coil_id, workOrderId: wo && wo.work_order_id,
+          problems, reason: String(b.override_reason).trim(), who: userName() })).override_id;
+      }
+      const scrapReason = scrap > 0 && b.scrap_reason ? String(b.scrap_reason) : null;
       await db.query(`
-        INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used, scrap_lf, operator)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used, scrap_lf, operator, work_order_id, scrap_reason, override_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, (SELECT code FROM scrap_reasons WHERE code = $9), $10)`,
       [coil.coil_id, line.order_item_id, pieces, len, Math.round(used * 10) / 10, scrap,
-        (b.operator || '').trim() || null]);
+        (b.operator || '').trim() || null, wo ? wo.work_order_id : null, scrapReason, overrideId]);
       await db.query(`UPDATE orders SET status = 'in_production' WHERE order_id = $1 AND status = 'confirmed'`, [orderId]);
+      if (wo) {
+        await db.query(`UPDATE work_orders SET status = CASE WHEN status = 'planned' THEN 'in_progress' ELSE status END,
+          actual_start = COALESCE(actual_start, now()), operator = COALESCE(operator, $2) WHERE work_order_id = $1`, [wo.work_order_id, who]);
+        await WorkOrders.event(db, wo.work_order_id, 'run', `Line ${line.line_no}: ${pieces} pcs from coil ${coil.coil_tag}, ${Math.round(used * 10) / 10} LF${scrap ? ` (${scrap} scrap)` : ''}`, who);
+      }
       await Reservations.sync(db, orderId, who, 'Run logged');
       await Reservations.rebalance(db, { coilId: coil.coil_id }, who, `Coil ${coil.coil_tag} cut for ${line.order_number || 'another order'}`);
     });
-    res.redirect(`/orders/${orderId}#production`);
+    res.redirect(woBack ? `${woBack}#runs` : `/orders/${orderId}#production`);
   } catch (err) {
     if (err instanceof Promised) return back(err.message);
     const msg = runError(err);

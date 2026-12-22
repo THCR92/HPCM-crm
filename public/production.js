@@ -48,7 +48,7 @@
       if (l.dataset.gauge && l.dataset.gauge !== c.dataset.gauge) problems.push("this coil isn't the line's gauge");
     }
     warning.hidden = !problems.length;
-    confirmBox.hidden = !problems.length;
+    if (confirmBox) confirmBox.hidden = !problems.length;
     warning.textContent = problems.length ? `Check the coil: ${problems.join(', and ')}.` : '';
   }
 

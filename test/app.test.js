@@ -349,12 +349,12 @@ test('coils by linear foot: receive, run against an order line, mismatch check, 
   const { color_id: slateTx } = await ids("SELECT color_id FROM colors WHERE supplier_id = $1 AND finish = 'textured'", [sup]);
   const { gauge_id: g26 } = await ids('SELECT gauge_id FROM gauges WHERE gauge = 26');
 
-  let res = await form('/coils', { coil_tag: `C-${tag}`, color_id: slate, gauge_id: g26, width_in: 20, initial_lf: 1500 });
+  let res = await form('/coils', { coil_tag: `C-${tag}`, color_id: slate, gauge_id: g26, width_in: 20.375, initial_lf: 1500 });
   assert.strictEqual(res.status, 302);
   const coil = await ids('SELECT coil_id, supplier_id, current_lf FROM coils WHERE coil_tag = $1', [`C-${tag}`]);
   assert.strictEqual(coil.supplier_id, sup); // supplier comes from the color
   assert.strictEqual(coil.current_lf, 1500);
-  res = await form('/coils', { coil_tag: `C-${tag}`, color_id: slate, gauge_id: g26, width_in: 20, initial_lf: 10 });
+  res = await form('/coils', { coil_tag: `C-${tag}`, color_id: slate, gauge_id: g26, width_in: 20.375, initial_lf: 10 });
   assert.match(errorOf(res), /already in the system/);
 
   // Order with a Snap Lock 26 line in Slate (smooth): 10 pcs @ 12'.
@@ -366,10 +366,11 @@ test('coils by linear foot: receive, run against an order line, mismatch check, 
     SELECT $1, product_id, $2, 10, 144 FROM products WHERE sku = 'PNL-SL-26' RETURNING order_item_id`, [oid, slate]);
 
   // A textured-Slate coil doesn't match the smooth-Slate line.
-  await form('/coils', { coil_tag: `T-${tag}`, color_id: slateTx, gauge_id: g26, width_in: 20, initial_lf: 800 });
+  await form('/coils', { coil_tag: `T-${tag}`, color_id: slateTx, gauge_id: g26, width_in: 20.375, initial_lf: 800 });
   const tx2 = await ids('SELECT coil_id FROM coils WHERE coil_tag = $1', [`T-${tag}`]);
   res = await form(`/orders/${oid}/runs`, { order_item_id: item, coil_id: tx2.coil_id, pieces: 10, ft: '12', inch: '' });
-  assert.match(errorOf(res), /Use this coil anyway/);
+  // Using it anyway takes an Admin or Manager's OK with a reason (Tyler 2026-12-22).
+  assert.match(errorOf(res), /give a reason under "OK a coil that doesn't match"/);
 
   // Matching coil: 10 x 12' = 120 LF + 3 LF scrap.
   res = await form(`/orders/${oid}/runs`, { order_item_id: item, coil_id: coil.coil_id, pieces: 10, ft: '12', inch: '', scrap_lf: 3 });
@@ -3353,4 +3354,125 @@ test('coil reservations: a run that cuts into coil promised to another order ask
   const la = await one('SELECT * FROM coil_line_needs WHERE order_id = $1', [a]);
   assert.strictEqual(la.status, 'short');
   assert.strictEqual(Number(la.short_lf), 32);
+});
+
+// ---------------------------------------------------------------------------
+// Work orders (Tyler 2026-12-22)
+// ---------------------------------------------------------------------------
+test('work orders: one per work center from the revision; runs, rejects, holds, QC, coil OKs, change orders, export, cancel', async () => {
+  const form = (path, body, cookie) => fetch(base + path, { method: 'POST', body: new URLSearchParams(body), redirect: 'manual', headers: cookie ? { cookie } : {} });
+  const where = (res) => decodeURIComponent(res.headers.get('location') || '');
+  const one = async (sql, params) => (await query(sql, params)).rows[0];
+  const { rows: [col] } = await query(`INSERT INTO colors (name, finish) VALUES ('WO Test ' || gen_random_uuid(), 'smooth') RETURNING color_id`);
+  const { rows: [other] } = await query(`INSERT INTO colors (name, finish) VALUES ('WO Other ' || gen_random_uuid(), 'smooth') RETURNING color_id`);
+  const { gauge_id: g26 } = await one('SELECT gauge_id FROM gauges WHERE gauge = 26');
+  const pbr = await productId('PNL-PBR-26');
+  const trim = await productId('TRM-CUST-26');
+  const { product_id: acc } = await one("SELECT product_id FROM products WHERE category = 'accessory' AND active AND NOT is_rental ORDER BY product_id LIMIT 1");
+  const tag = Math.random().toString(36).slice(2, 8);
+  const coil = async (t, color, width) => (await one(`INSERT INTO coils (coil_tag, color_id, gauge_id, width_in, initial_lf, current_lf)
+    VALUES ($1, $2, $3, $4, 500, 500) RETURNING coil_id`, [`${t}-${tag}`, color, g26, width])).coil_id;
+  const good = await coil('WG', col.color_id, 43);
+  const wrong = await coil('WX', other.color_id, 43);
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('WO ' || gen_random_uuid()) RETURNING customer_id");
+  const body = (pieces) => ({ customer_id: c.customer_id, job_name: 'WO', need_by: '2027-01-20', sections: [
+    { area: 'wall', items: [{ product_id: pbr, color_id: col.color_id, pieces, length_in: 120, unit_price: 5 }] },
+    { area: 'trim', items: [{ product_id: trim, color_id: col.color_id, pieces: 3, length_in: 120, width_in: 12, unit_price: 40.8 }] },
+    { area: 'other', items: [{ product_id: acc, pieces: 2, unit_price: 5 }] }] });
+  const out = await (await post('/orders', body(10))).json();
+  assert.ok(out.ok, out.error);
+  const id = Number(out.redirect.split('/').pop());
+  await form(`/orders/${id}/status`, { status: 'confirmed', need_by: '2027-01-20' });
+
+  // One work order per center, made from Rev 1.
+  const wos = (await query(`SELECT w.*, wc.code FROM work_orders w JOIN work_centers wc USING (work_center_id) WHERE order_id = $1 ORDER BY seq`, [id])).rows;
+  assert.deepStrictEqual(wos.map((w) => w.code).sort(), ['PBR', 'PICK', 'TRIM']);
+  assert.ok(wos.every((w) => w.order_rev === 1 && w.status === 'planned'));
+  const wo = wos.find((w) => w.code === 'PBR');
+  const { order_item_id: item } = await one('SELECT wl.order_item_id FROM work_order_lines wl WHERE work_order_id = $1', [wo.work_order_id]);
+
+  // Plan it, then log 4 of 10 panels from the work order.
+  await form(`/work-orders/${wo.work_order_id}/plan`, { machine: 'PBR mill', tooling: 'PBR rolls', operator: 'Sam', planned_start: '2027-01-10', planned_finish: '2027-01-11' });
+  let res = await form(`/orders/${id}/runs`, { work_order_id: wo.work_order_id, order_item_id: item, coil_id: good, pieces: 4, ft: 10, inch: '' });
+  assert.match(where(res), new RegExp(`/work-orders/${wo.work_order_id}#runs$`));
+  let w = await one('SELECT * FROM work_orders WHERE work_order_id = $1', [wo.work_order_id]);
+  assert.strictEqual(w.status, 'in_progress');
+  assert.ok(w.actual_start);
+  assert.strictEqual(w.operator, 'Sam');
+  assert.strictEqual((await one('SELECT work_order_id FROM production_runs WHERE order_item_id = $1', [item])).work_order_id, wo.work_order_id);
+  assert.strictEqual(Number((await one('SELECT current_lf FROM coils WHERE coil_id = $1', [good])).current_lf), 460);
+
+  // Wrong coil: the shop can't use it; an Admin can, with a reason that's recorded.
+  const shop = await signIn('production');
+  res = await form(`/orders/${id}/runs`, { work_order_id: wo.work_order_id, order_item_id: item, coil_id: wrong, pieces: 1, ft: 10, inch: '' }, shop);
+  assert.match(where(res), /Admin or Manager has to OK this coil/);
+  res = await form(`/orders/${id}/runs`, { work_order_id: wo.work_order_id, order_item_id: item, coil_id: wrong, pieces: 1, ft: 10, inch: '' });
+  assert.match(where(res), /give a reason/);
+  res = await form(`/orders/${id}/runs`, { work_order_id: wo.work_order_id, order_item_id: item, coil_id: wrong, pieces: 1, ft: 10, inch: '', override_reason: 'Customer OK\'d the close color' });
+  assert.doesNotMatch(where(res), /error=/);
+  const ov = await one('SELECT * FROM material_overrides WHERE order_item_id = $1 AND coil_id = $2', [item, wrong]);
+  assert.match(ov.mismatch, /the coil is/);
+  assert.strictEqual(ov.reason, 'Customer OK\'d the close color');
+  assert.ok((await one('SELECT override_id FROM production_runs WHERE order_item_id = $1 AND coil_id = $2', [item, wrong])).override_id);
+  // Once OK'd, the shop can use that coil for that line.
+  res = await form(`/orders/${id}/runs`, { work_order_id: wo.work_order_id, order_item_id: item, coil_id: wrong, pieces: 1, ft: 10, inch: '' }, shop);
+  assert.doesNotMatch(where(res), /error=/);
+
+  // 6 made; 1 rejected for paint damage: 5 good, 5 left.
+  const { work_order_line_id: wl } = await one('SELECT work_order_line_id FROM work_order_lines WHERE order_item_id = $1', [item]);
+  await form(`/work-orders/${wo.work_order_id}/lines/${wl}/reject`, { qty: 1, reason: 'paint', note: 'scratched' });
+  let page = await (await fetch(`${base}/work-orders/${wo.work_order_id}`)).text();
+  assert.match(page, /Paint or finish damage/);
+  const WorkOrders = require('../src/work-orders');
+  let [ln] = await WorkOrders.lines({ query }, wo.work_order_id);
+  assert.deepStrictEqual([ln.made, Number(ln.rejected), ln.remaining], [6, 1, 5]);
+
+  // On hold: no runs until it's lifted.
+  await form(`/work-orders/${wo.work_order_id}/hold`, { reason: 'Waiting on rolls' });
+  res = await form(`/orders/${id}/runs`, { work_order_id: wo.work_order_id, order_item_id: item, coil_id: good, pieces: 5, ft: 10, inch: '' });
+  assert.match(where(res), /on hold: Waiting on rolls/);
+  await form(`/work-orders/${wo.work_order_id}/release`, {});
+  res = await form(`/orders/${id}/runs`, { work_order_id: wo.work_order_id, order_item_id: item, coil_id: good, pieces: 5, ft: 10, inch: '' });
+  assert.doesNotMatch(where(res), /error=/);
+
+  // Finished, then QC. The order can't go Ready while it waits for QC.
+  await form(`/work-orders/${wo.work_order_id}/finish`, {});
+  assert.strictEqual((await one('SELECT status FROM work_orders WHERE work_order_id = $1', [wo.work_order_id])).status, 'qc');
+  await addPhotos(id);
+  res = await form(`/orders/${id}/status`, { status: 'ready' });
+  assert.match(where(res), /has to pass QC first/);
+  res = await form(`/work-orders/${wo.work_order_id}/qc`, { pass: '0', note: '' });
+  assert.match(where(res), /Say what failed/);
+  await form(`/work-orders/${wo.work_order_id}/qc`, { pass: '1', note: 'Lengths checked' });
+  w = await one('SELECT * FROM work_orders WHERE work_order_id = $1', [wo.work_order_id]);
+  assert.strictEqual(w.status, 'done');
+  assert.ok(w.qc_by && w.qc_at);
+
+  // An approved change order to 12 panels: the work order opens again on Rev 2.
+  const ids = (await query('SELECT order_item_id FROM order_items WHERE order_id = $1 ORDER BY line_no', [id])).rows.map((r) => r.order_item_id);
+  const b2 = body(12);
+  b2.sections.forEach((s, k) => { s.items[0].order_item_id = ids[k]; });
+  const ch = await changeOrder(id, b2, 'Two more panels');
+  assert.ok(ch.approved, JSON.stringify(ch));
+  w = await one('SELECT * FROM work_orders WHERE work_order_id = $1', [wo.work_order_id]);
+  assert.strictEqual(w.status, 'in_progress');
+  assert.strictEqual(w.order_rev, 2);
+  [ln] = await WorkOrders.lines({ query }, wo.work_order_id);
+  assert.deepStrictEqual([Number(ln.qty_ordered), ln.remaining], [12, 2]);
+
+  // Printable and exportable cut list.
+  page = await (await fetch(`${base}/work-orders/${wo.work_order_id}`)).text();
+  assert.match(page, /Rev 2/);
+  assert.match(page, /PBR mill/);
+  const csv = await (await fetch(`${base}/work-orders/${wo.work_order_id}/cut-list.csv`)).text();
+  assert.match(csv, /^Work order,Order,Rev,Work center,Line/);
+  assert.match(csv, /,2,PBR \/ R panel,1,/);
+  for (const p of ['/work-orders', '/work-orders?show=all', '/work-centers', `/orders/${id}`]) {
+    assert.strictEqual((await fetch(base + p)).status, 200, p);
+  }
+
+  // Cancelled order: its open work orders are cancelled.
+  await form(`/orders/${id}/status`, { status: 'cancelled' });
+  const left = (await query(`SELECT status FROM work_orders WHERE order_id = $1 AND status <> 'done'`, [id])).rows;
+  assert.ok(left.every((x) => x.status === 'cancelled'));
 });

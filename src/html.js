@@ -77,6 +77,7 @@ const NAV = [
   ['/products', 'Price list', 'prices'],
   ['/colors', 'Colors'],
   ['/board', 'Shop board'],
+  ['/work-orders', 'Work orders'],
   ['/shop', 'Shop photos', 'production'],
   ['menu', 'Reports'],
   ['/admin', 'Admin', 'admin'],

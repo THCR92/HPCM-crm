@@ -590,6 +590,7 @@ router.post('/portal/orders/:id(\\d+)/place', signedIn, async (req, res) => {
   await tx(async (db) => {
     await Revisions.approvalRevision(db, id, who);
     await require('../reservations').sync(db, id, who, 'Reserved when ordered');
+    await require('../work-orders').sync(db, id, who);
   });
   notices.orderPlaced(id);
   back();

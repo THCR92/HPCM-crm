@@ -31,11 +31,12 @@ const PERMISSIONS = {
   screws: 'Edit which screws and clips go with panels, trim and accessories',
   reports: 'See the Reports page (sales, customers, colors, production)',
   portal: 'Turn the customer portal on for customers, invite their logins and choose which prices they see',
+  quality: 'Pass or fail work orders at quality control',
 };
 
 const ROLE_DEFAULTS = {
   admin: Object.keys(PERMISSIONS),
-  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal'],
+  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality'],
   sales: ['prices', 'quotes', 'approve', 'customers', 'drawings'],
   production: ['drawings', 'production', 'inventory'],
 };
