@@ -62,7 +62,7 @@ function layoutPdf(o, { sizeCol, areaLabel, files = new Map() }, spots) {
     doc.font('Helvetica').fontSize(8.5).fillColor(MUTED).text(SHOP, left, 108);
     // Number on the same line, same size as QUOTE / ORDER (Tyler 2026-12-02).
     doc.font('Helvetica-Bold').fontSize(20).fillColor(NAVY).text(`${isQuote ? 'QUOTE' : 'ORDER'} ${o.order_number}`, left, 40, { width, align: 'right' });
-    doc.font('Helvetica').fontSize(10).fillColor('black').text(usDate(isQuote ? o.quoted_on : o.ordered_on), { width, align: 'right' });
+    doc.font('Helvetica').fontSize(10).fillColor('black').text(`${!isQuote && o.current_rev ? `Rev ${o.current_rev} · ` : ''}${usDate(isQuote ? o.quoted_on : o.ordered_on)}`, { width, align: 'right' });
     doc.moveTo(left, 124).lineTo(left + width, 124).lineWidth(1.5).strokeColor(NAVY).stroke();
 
     // Customer and job.

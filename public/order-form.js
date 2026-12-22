@@ -505,7 +505,16 @@
     const h = state.header;
     const field = (name, label, type = 'text', extra = '') =>
       `<label>${label}<input data-h="${name}" type="${type}" value="${esc(h[name] ?? '')}" ${extra}></label>`;
-    return `<div class="card form-grid">
+    // An order (not a quote) changes through a change order (Tyler 2026-12-22).
+    const changing = !portal && h.order_id && h.status && h.status !== 'quote';
+    return `${changing ? `<div class="card change-reason">
+      ${h.open_co_no ? `<p class="alert">Change order CO-${h.open_co_no} is already waiting on this order. Saving more line, price or drawing changes
+        won't work until it's approved or withdrawn; PO #, notes, contact details and a later Need by still save.</p>` : ''}
+      <p class="small">This is an order. Changes to lines, specs, colors, lengths, prices or delivery become a <strong>change order</strong>:
+        the order, cut sheet and QuickBooks stay as they are until it's approved. PO #, notes, contact details and a later Need by save straight away.</p>
+      <label>Reason for this change${h.status === 'completed' || h.status === 'invoiced' ? '' : ' *'}
+        <textarea data-h="change_reason" rows="2" maxlength="1000" placeholder="e.g. customer called: 4 more panels at 12' and color to Charcoal">${esc(h.change_reason || '')}</textarea></label>
+    </div>` : ''}<div class="card form-grid">
       ${portal ? `<div class="span2"><span class="muted small">Customer</span><br><strong>${esc(customers[0] ? customers[0].name : '')}</strong></div>`
     : `<label class="span2">Contractor / customer *
         <span class="row"><select data-h="customer_id" data-combo aria-label="Customer" required>

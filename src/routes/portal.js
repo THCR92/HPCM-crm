@@ -8,7 +8,9 @@
 // customer's page (src/routes/customers.js).
 const crypto = require('crypto');
 const { fulfillLabel, atJob } = require('../fulfillment');
-const { query } = require('../db');
+const { query, tx } = require('../db');
+const Revisions = require('../revisions');
+const ChangeOrders = require('../change-orders');
 const TrimPrice = require('../../public/trim-price');
 const CustomerTypes = require('../customer-types');
 const { hashPassword, checkPassword, passwordProblem } = require('../auth');
@@ -381,6 +383,10 @@ router.get('/portal/orders/:id(\\d+)', signedIn, async (req, res) => {
     o.customer_decline_reason ? ` (${DECLINE_REASONS[o.customer_decline_reason]})` : ''}${
     o.customer_decision_note ? html`<br><span class="muted">${o.customer_decision_note}</span>` : ''}
     </div>`;
+  // A change to their order waiting for approval (Tyler 2026-12-22).
+  const co = isQuote ? null : await ChangeOrders.openFor(o.order_id);
+  const coBox = co ? ChangeOrders.portalBox(o, co, await ChangeOrders.linesOf(co.change_order_id),
+    { canAnswer: l.can_approve, prices: l.portal_line_prices || l.portal_totals }) : '';
   const placedBox = o.placed_in_portal && !isQuote && o.status !== 'cancelled'
     ? html`<div class="notice no-print">Ordered by ${o.approved_by}${o.ordered_on ? ` on ${date(o.ordered_on)}` : ''}.</div>` : '';
   let answer = '';
@@ -433,6 +439,7 @@ router.get('/portal/orders/:id(\\d+)', signedIn, async (req, res) => {
     <div class="no-print">${steps(o)}</div>
     ${MaterialOrders.portalSection(o, await MaterialOrders.list(o.order_id))}
     ${handoffBox(o)}
+    ${coBox}
     ${placedBox}
     ${decided || ''}
     ${req.query.cancelled ? html`<div class="notice no-print">The quote is cancelled. We've let the office know.</div>` : ''}
@@ -454,6 +461,31 @@ router.get('/portal/orders/:id(\\d+)', signedIn, async (req, res) => {
     ${filesSection(o)}`,
     scripts: ['/attachments.js', '/vendor/pdfjs/pdf.min.js', '/line-pdfs.js'],
   }));
+});
+
+// The customer OKs or declines a change to their order (Tyler 2026-12-22).
+router.post('/portal/orders/:id(\\d+)/changes/:co(\\d+)', signedIn, async (req, res) => {
+  const l = req.login;
+  const id = Number(req.params.id);
+  const back = (error) => res.redirect(`/portal/orders/${id}${error ? `?error=${encodeURIComponent(error)}` : ''}#co`);
+  if (!l.can_approve) return back('Only a manager or admin on your team can OK changes.');
+  const o = await customerOrder(l, id);
+  if (!o) return res.status(404).send('Not found');
+  const b = req.body;
+  const note = String(b.note || '').trim().slice(0, 500);
+  try {
+    if (b.answer === 'ok') {
+      if (b.checked !== '1') return back('Tick the box to say you checked the changes.');
+      await ChangeOrders.customerOk(id, Number(req.params.co), { by: `${l.full_name} (${l.email})`, method: 'portal', note, recordedBy: l.full_name });
+    } else {
+      await ChangeOrders.customerDeclined(id, Number(req.params.co), { by: `${l.full_name} (${l.email})`, note });
+    }
+  } catch (err) {
+    if (!(err instanceof UserError)) throw err;
+    return back(err.message);
+  }
+  notices.changeOrderAnswered(Number(req.params.co));
+  back();
 });
 
 router.post('/portal/orders/:id(\\d+)/decision', signedIn, async (req, res) => {
@@ -554,6 +586,8 @@ router.post('/portal/orders/:id(\\d+)/place', signedIn, async (req, res) => {
     WHERE o.order_id = $2 AND ${visible(l)} AND o.status = 'quote' AND o.customer_decision = 'approved'`,
   [l.customer_id, id, needBy, who, po, note]);
   if (!rowCount) return back('This quote changed while you were looking at it. Check it and try again.');
+  // Rev 1: the frozen copy of what they ordered (Tyler 2026-12-22).
+  await tx((db) => Revisions.approvalRevision(db, id, who));
   notices.orderPlaced(id);
   back();
 });
@@ -954,7 +988,7 @@ function photosSection(o) {
 // ---- drawings the customer adds, and the photos we take (part 3) ------------------------
 const OPEN_FOR_FILES = ['quote', 'confirmed', 'in_production'];
 function filesSection(o) {
-  const mine = o.attachments.filter((a) => a.from_customer);
+  const mine = [...o.attachments, ...(o.pending_files || [])].filter((a) => a.from_customer);
   const canAdd = OPEN_FOR_FILES.includes(o.status);
   if (!mine.length && !canAdd) return '';
   const items = o.sections.flatMap((sec) => sec.items).filter((i) => !i.is_auto);
@@ -966,6 +1000,7 @@ function filesSection(o) {
     const url = `/portal/orders/${o.order_id}/files/${a.attachment_id}`;
     return html`<div class="drawing" id="drawing-${a.attachment_id}">
       <div class="drawing-head"><strong>${a.order_item_id ? `Line ${a.line_no}: ${a.product_name}` : 'Whole order'}</strong>
+        ${a.pending ? html`<span class="badge badge-quote">Sent after ordering: we'll add it to your order with a change</span>` : ''}
         <span class="muted small">${a.filename} · ${fileSize(a.byte_size)}</span>${a.note ? html`<span>${a.note}</span>` : ''}
         <span class="actions"><a class="btn small" href="${url}" target="_blank" rel="noopener">Open</a></span></div>
       ${isImage(a) ? html`<a href="${url}" target="_blank" rel="noopener"><img src="${url}" alt="${a.filename}"></a>` : ''}</div>`;
@@ -995,10 +1030,12 @@ router.post('/portal/orders/:id(\\d+)/files', signedIn, express.raw({ type: () =
   if (lineId && !o.sections.some((sec) => sec.items.some((i) => i.order_item_id === lineId))) {
     return res.status(400).json({ error: 'That line isn\'t on this order.' });
   }
+  // After it's ordered, a new file waits for the office to put it in a change order (Tyler 2026-12-22).
   const { rows: [a] } = await query(`
-    INSERT INTO order_attachments (order_id, order_item_id, filename, content_type, byte_size, data, note, uploaded_by, from_customer)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true) RETURNING attachment_id`,
-  [o.order_id, lineId, filename.slice(0, 200), type, req.body.length, req.body, String(req.query.note || '').trim().slice(0, 500) || null, l.full_name]);
+    INSERT INTO order_attachments (order_id, order_item_id, filename, content_type, byte_size, data, note, uploaded_by, from_customer, pending)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, $9) RETURNING attachment_id`,
+  [o.order_id, lineId, filename.slice(0, 200), type, req.body.length, req.body, String(req.query.note || '').trim().slice(0, 500) || null, l.full_name,
+    o.status !== 'quote']);
   res.json({ ok: true, attachment_id: a.attachment_id });
 });
 

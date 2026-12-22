@@ -147,11 +147,48 @@ async function passwordLink(login, url, { reset = false } = {}) {
   return mail.send({ to: login.email, subject: reset ? 'Reset your High Plains Custom Metal password' : 'Your High Plains Custom Metal customer login', text, kind: reset ? 'password_reset' : 'invite' });
 }
 
+// A change to an order needs the customer's OK (Tyler 2026-12-22): tell whoever it's for in
+// the portal (or the order's portal login).
+async function changeOrderCreated(coId) {
+  const { rows: [o] } = await query(`
+    SELECT co.order_id, co.co_no, co.reason, co.needs_customer, o.order_number, o.job_name, o.po_number, l.email, l.full_name
+    FROM change_orders co JOIN orders o USING (order_id) JOIN customers c USING (customer_id)
+    JOIN customer_logins l ON l.login_id = o.customer_login_id AND l.active
+    WHERE co.change_order_id = $1 AND c.portal_enabled AND NOT o.portal_hidden`, [coId]);
+  if (!o || !o.needs_customer) return;
+  const text = [
+    `Hello ${o.full_name.split(' ')[0]},`, '',
+    `There's a change to your order ${o.order_number}${o.job_name ? ` (${o.job_name})` : ''}${o.po_number ? `, PO ${o.po_number}` : ''}: ${o.reason}`,
+    'Please look it over and OK it in the portal. Your order stays as it was until the change is approved.',
+    '', `${site()}/portal/orders/${o.order_id}`,
+  ].join('\n');
+  await mail.send({ to: o.email, subject: `Change to order ${o.order_number}: needs your OK`, text, kind: 'change_order', orderId: o.order_id });
+}
+
+// The customer OK'd or declined a change in the portal: tell the shop's inbox.
+async function changeOrderAnswered(coId) {
+  const { rows: [o] } = await query(`
+    SELECT co.order_id, co.co_no, co.customer_ok_by, co.customer_ok_note, co.customer_declined_by, co.customer_decline_note,
+           o.order_number, c.display_name
+    FROM change_orders co JOIN orders o USING (order_id) JOIN customers c USING (customer_id) WHERE co.change_order_id = $1`, [coId]);
+  if (!o) return;
+  const ok = Boolean(o.customer_ok_by);
+  const text = [
+    `${o.display_name} ${ok ? "OK'd" : 'declined'} change order CO-${o.co_no} on ${o.order_number} in the customer portal.`,
+    `By: ${ok ? o.customer_ok_by : o.customer_declined_by}`,
+    ...((ok ? o.customer_ok_note : o.customer_decline_note) ? [`Their note: ${ok ? o.customer_ok_note : o.customer_decline_note}`] : []),
+    '', ok ? 'An Admin or Manager can approve it now (once the shop has signed off, if it needs that).' : 'Withdraw it, or call them.',
+    '', `${site()}/orders/${o.order_id}#change-order`,
+  ].join('\n');
+  await mail.send({ to: QUOTE_INBOX, subject: `Change CO-${o.co_no} on ${o.order_number} ${ok ? "OK'd" : 'declined'} by ${o.display_name}`, text, kind: 'change_order_answered', orderId: o.order_id });
+}
+
 // Fire and forget: a failed email never stops the page.
 const later = (fn) => (...args) => { fn(...args).catch((err) => console.error('Notice failed:', err.message)); };
 
 module.exports = {
   quoteAnswered: later(quoteAnswered), quoteCreated: later(quoteCreated), quoteCancelled: later(quoteCancelled), orderReady: later(orderReady),
   quoteConfirmed: later(quoteConfirmed), orderPlaced: later(orderPlaced), passwordLink,
+  changeOrderCreated: later(changeOrderCreated), changeOrderAnswered: later(changeOrderAnswered),
   now: { quoteAnswered, quoteCreated, quoteCancelled, orderReady, quoteConfirmed, orderPlaced },
 };

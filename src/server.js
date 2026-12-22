@@ -74,6 +74,8 @@ if (require.main === module) {
   qbo.startChecks();
   // Quotes a migration marked to get today's screw rules (Board & Batten, 2026-11-24).
   setTimeout(() => require('./refigure').refigureMarked().catch((err) => console.error('Refigure:', err.message)), 5000).unref();
+  // Orders from before revisions (Tyler 2026-12-22) get their Rev 1, recorded from how they are now.
+  setTimeout(() => require('./revisions').backfillAll().catch((err) => console.error('Revisions:', err.message)), 8000).unref();
 }
 
 module.exports = app;

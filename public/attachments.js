@@ -13,6 +13,8 @@
     const params = new URLSearchParams();
     if (form.elements.line.value) params.set('line', form.elements.line.value);
     if (form.elements.note.value.trim()) params.set('note', form.elements.note.value.trim());
+    // On an order, a new drawing goes in a change order, with why (Tyler 2026-12-22).
+    if (form.elements.reason && form.elements.reason.value.trim()) params.set('reason', form.elements.reason.value.trim());
     const button = form.querySelector('button');
     button.disabled = true;
     status.textContent = 'Uploading…';
@@ -24,6 +26,7 @@
       });
       const out = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(out.error || 'The upload didn\'t go through. Try again.');
+      if (out.redirect) { window.location = out.redirect; return; }
       window.location.hash = `drawing-${out.attachment_id}`;
       window.location.reload();
     } catch (err) {

@@ -112,7 +112,8 @@ router.get('/', async (req, res) => {
       FROM orders o JOIN v_order_totals t USING (order_id)
       WHERE o.status IN ('quote', 'confirmed', 'in_production', 'ready')`),
     query(`
-      SELECT o.order_id, o.order_number, o.job_name, o.status, o.need_by, o.fulfillment,
+      SELECT o.order_id, o.order_number, o.job_name, o.status, o.need_by, o.fulfillment, o.current_rev,
+             EXISTS (SELECT 1 FROM change_orders co WHERE co.order_id = o.order_id AND co.status = 'open') AS change_pending,
              c.display_name AS customer_name,
              o.need_by - (now() AT TIME ZONE '${TZ}')::date AS days_left
       FROM orders o JOIN customers c USING (customer_id)
@@ -186,7 +187,8 @@ router.get('/', async (req, res) => {
         <tr class="due-${dueClass(o.days_left)}">
           <td class="due"><div class="when">${dueText(o.days_left)}</div><div class="date">${date(o.need_by)}</div></td>
           <td class="what">
-            <div class="top"><span class="order">${o.order_number}</span>
+            <div class="top"><span class="order">${o.order_number}${o.current_rev ? html` <span class="rev">Rev ${o.current_rev}</span>` : ''}</span>
+              ${o.change_pending ? html`<span class="pill held">Change pending</span>` : ''}
               <span class="cust">${o.customer_name}</span>
               <span class="pill ${o.status}">${STATUS_TEXT[o.status]}</span></div>
             <div class="mats"><span class="job">${o.job_name ? `${o.job_name} · ` : ''}${

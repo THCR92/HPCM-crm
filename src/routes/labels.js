@@ -205,12 +205,14 @@ router.get('/labels/order/:id(\\d+)', async (req, res) => {
   const lines = await orderLines(o.order_id);
   const total = lines.reduce((a, l) => a + l.bundles.length, 0);
   const head = [o.customer, o.job_name, o.need_by ? `Need by ${date(o.need_by)}` : '', fulfillLabel(o.fulfillment)];
+  // The order's revision on every label (Tyler 2026-12-22).
+  const rev = o.current_rev ? ` · Rev ${o.current_rev}` : '';
   const labels = [];
   const onlyLine = Number(req.query.line) || null;
   const onlyBundle = Number(req.query.bundle) || null;
   if (!onlyLine && !onlyBundle) {
     labels.push({ code: o.order_number, big: o.order_number, title: 'Whole order',
-      lines: [...head, `${lines.length} line${lines.length === 1 ? '' : 's'}, ${total} bundle${total === 1 ? '' : 's'}`] });
+      lines: [...head, `${lines.length} line${lines.length === 1 ? '' : 's'}, ${total} bundle${total === 1 ? '' : 's'}${rev}`] });
   }
   for (const l of lines) {
     if (onlyLine && l.order_item_id !== onlyLine) continue;
@@ -221,7 +223,7 @@ router.get('/labels/order/:id(\\d+)', async (req, res) => {
         lines: [[l.color, l.gauge ? `${l.gauge} ga` : ''].filter(Boolean).join(' · '),
           `${o.customer}${o.job_name ? ` · ${o.job_name}` : ''}`,
           `${l.section_label || AREA[l.area] || ''}${l.section_label || l.area ? ' · ' : ''}line ${l.line_no}${
-            l.bundles.length > 1 ? ` · bundle ${b.seq} of ${l.bundles.length}` : ''}`],
+            l.bundles.length > 1 ? ` · bundle ${b.seq} of ${l.bundles.length}` : ''}${rev}`],
       });
     }
   }
@@ -300,7 +302,7 @@ router.get('/orders/:id(\\d+)/pack', need('production'), async (req, res) => {
   res.send(layout({
     title: `Pack ${o.order_number}`, active: '/orders', scripts: ['/photos.js'],
     body: html`
-    <div class="page-head"><h1>Pack and check ${o.order_number}</h1>
+    <div class="page-head"><h1>Pack and check ${o.order_number}${o.current_rev ? html` <span class="muted">Rev ${o.current_rev}</span>` : ''}</h1>
       <div class="actions"><a class="btn primary" href="/labels/order/${o.order_id}">Print all labels</a>
         <a class="btn" href="/orders/${o.order_id}">Back to the order</a></div></div>
     <p><strong>${o.customer}</strong>${o.job_name ? ` · ${o.job_name}` : ''}${o.need_by ? ` · need by ${date(o.need_by)}` : ''}
@@ -475,7 +477,7 @@ router.get('/orders/:id(\\d+)/handoff', async (req, res) => {
   res.send(layout({
     title: `${method === 'delivery' ? 'Deliver' : 'Pick up'} ${o.order_number}`, active: '/orders',
     body: html`
-    <div class="page-head"><h1>${method === 'delivery' ? 'Delivery' : 'Pickup'}: ${o.order_number}</h1>
+    <div class="page-head"><h1>${method === 'delivery' ? 'Delivery' : 'Pickup'}: ${o.order_number}${o.current_rev ? html` <span class="muted">Rev ${o.current_rev}</span>` : ''}</h1>
       <a class="btn" href="/orders/${o.order_id}">Back to the order</a></div>
     ${req.query.err ? html`<div class="alert">${req.query.err}</div>` : ''}
     <div class="card handoff">
@@ -510,6 +512,9 @@ router.post('/orders/:id(\\d+)/handoff', async (req, res) => {
   const { rows: [o] } = await query('SELECT status FROM orders WHERE order_id = $1', [orderId]);
   if (!o) return res.status(404).send('Order not found');
   if (!HANDOFF_FROM.includes(o.status)) return back(`This order is ${o.status}.`);
+  // Not out the door while a change to it waits (Tyler 2026-12-22).
+  const co = await require('../change-orders').openFor(orderId);
+  if (co) return back(`Change order CO-${co.co_no} is waiting for approval. Approve or withdraw it before this goes out.`);
   // Going straight out without being marked Ready still needs the length check photos.
   if (o.status !== 'ready' && HANDOFF_FROM.includes(o.status)) {
     const missing = await proof.blockingPhotos(orderId);

@@ -532,3 +532,20 @@ ul.plain li:last-child { border-bottom: 0; }
 .fam-head td { background: #f4f6f9; border-bottom: 0; } .fam-member td:first-child { padding-left: 1.6rem; }
 .coil-box { margin: 1rem 0; }
 .coil-box h3 { margin-top: 0; }
+
+/* Revisions and change orders (Tyler 2026-12-22). */
+.rev-no { font-size: 1.1rem; font-weight: 700; }
+.held-banner { border: 3px solid #b00020; background: #fdecea; color: #7a0013; font-weight: 700; padding: .5rem .75rem; margin: .5rem 0;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+tr.line-held td { background: #fdecea; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.held-tag { color: #b00020; font-weight: 700; font-size: .85rem; }
+.change-order { margin: 1rem 0; }
+.change-order.co-open { border-left: 6px solid #d08b00; }
+.change-order h2 { margin-top: 0; }
+.co-lines tr.co-remove td { text-decoration: line-through; text-decoration-color: #b00020; }
+.co-lines tr.co-remove td:last-child, .co-lines tr.co-remove td:nth-child(4) { text-decoration: none; }
+.co-steps { list-style: none; padding-left: 0; }
+.co-steps li { margin: .2rem 0; }
+.co-form { margin: .75rem 0; }
+.history .change-order { border-left: 4px solid #ccc; }
+.pending-files { margin: .75rem 0; }

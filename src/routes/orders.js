@@ -16,7 +16,7 @@ const { quotePdf, drawingFiles } = require('../quote-pdf');
 const CustomerTypes = require('../customer-types');
 const notices = require('../notices');
 const proof = require('../proof');
-const { can, need, userName, isAdmin } = require('../auth');
+const { can, need, userName, isAdmin, currentUser } = require('../auth');
 const Screws = require('../../public/screws');
 const {
   html, raw, layout, money, num, date, statusBadge, UNIT_LABEL, STATUS_LABEL, AREA_LABEL, LOST_REASONS, deleteButton, typedDelete,
@@ -38,6 +38,8 @@ const APPROVED = ['confirmed', 'in_production', 'ready', 'completed'];
 const AREAS = ['roof', 'wall', 'trim', 'other'];
 
 const Waiting = require('../waiting');
+const Revisions = require('../revisions');
+const ChangeOrders = require('../change-orders');
 // A date (or timestamp) as YYYY-MM-DD in Cheyenne, and today's.
 const dateStr = (d) => (typeof d === 'string' ? d.slice(0, 10) : new Date(d).toLocaleDateString('en-CA', { timeZone: 'America/Denver' }));
 // When the customer sent it: the day they placed the order, or wrote the quote.
@@ -77,7 +79,7 @@ async function loadOrder(id) {
     'SELECT * FROM order_sections WHERE order_id = $1 ORDER BY sort_order, section_id', [id]);
   const { rows: items } = await query(`
     SELECT oi.*, p.name AS product_name, p.sku, p.category, p.is_rental, p.needs_pitch, p.needs_dims, p.needs_drawing,
-           EXISTS (SELECT 1 FROM order_attachments a WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof) AS has_drawing, p.gauge_id AS product_gauge_id, p.girth_in AS product_girth_in,
+           EXISTS (SELECT 1 FROM order_attachments a WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof AND NOT a.pending AND a.retired_at IS NULL) AS has_drawing, p.gauge_id AS product_gauge_id, p.girth_in AS product_girth_in,
            p.flat_extra_in AS product_flat_extra,
            (SELECT pp.coil_extra_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id) AS coil_extra,
            COALESCE(p.coil_width_in, (SELECT pp.coil_width_in FROM panel_profiles pp WHERE pp.profile_id = p.profile_id)) AS coil_width,
@@ -105,14 +107,16 @@ async function loadOrder(id) {
   order.sections = sections;
   const { rows: attachments } = await query(`
     SELECT a.attachment_id, a.order_item_id, a.filename, a.content_type, a.byte_size, a.note, a.created_at, a.uploaded_by, a.from_customer, a.is_proof,
-           oi.line_no, p.name AS product_name
+           a.pending, a.change_order_id, a.retire_change_order_id, a.sha256, oi.line_no, p.name AS product_name
     FROM order_attachments a
     LEFT JOIN order_items oi USING (order_item_id)
     LEFT JOIN products p ON p.product_id = oi.product_id
-    WHERE a.order_id = $1 ORDER BY oi.line_no NULLS FIRST, a.attachment_id`, [id]);
-  // Length check photos are kept apart from drawings.
+    WHERE a.order_id = $1 AND a.retired_at IS NULL ORDER BY oi.line_no NULLS FIRST, a.attachment_id`, [id]);
+  // Length check photos are kept apart from drawings. Drawings added to an order wait for
+  // their change order to be approved before they're on the cut sheet (Tyler 2026-12-22).
   order.photos = attachments.filter((a) => a.is_proof);
-  order.attachments = attachments.filter((a) => !a.is_proof);
+  order.attachments = attachments.filter((a) => !a.is_proof && !a.pending);
+  order.pending_files = attachments.filter((a) => !a.is_proof && a.pending);
   for (const i of items) {
     i.attachments = order.attachments.filter((a) => a.order_item_id === i.order_item_id);
     i.photos = order.photos.filter((a) => a.order_item_id === i.order_item_id);
@@ -175,7 +179,8 @@ async function loadScrewRules(db = { query }) {
 // ---------------------------------------------------------------------------
 // Saving (JSON posted by public/order-form.js)
 // ---------------------------------------------------------------------------
-class UserError extends Error {}
+// One error class for messages meant for the person (shared with change orders).
+const { UserError } = ChangeOrders;
 
 const text = (v, max) => {
   if (typeof v !== 'string' || v.trim() === '') return null;
@@ -424,7 +429,16 @@ function withClosures(rest, auto, header, productsById) {
 // keys: filled with { the form's line key: saved line id }, for uploading files to new lines.
 // autoDelivery: always figure the delivery charge from the miles (customer quotes).
 // noSetupFee: don't add the machine setup fee (estimates brought in from QuickBooks).
-async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = null, autoDelivery = false, noSetupFee = false } = {}) {
+// Once a quote is an order, the edit form's Save goes through change orders (src/change-orders.js):
+//   preview: do the save in a transaction, then roll it back and throw ChangeOrders.Preview
+//     with the order before and after, to see what it would change.
+//   applying: an approved change order is being applied (any status it may change).
+//   correction: ...a correction to a completed order.
+//   after(db): runs in the same transaction, before it's committed.
+async function saveOrder(orderId, body, {
+  who = userName(), extra = {}, keys = null, autoDelivery = false, noSetupFee = false,
+  preview = false, applying = false, correction = false, after = null,
+} = {}) {
   const header = { ...parseHeader(body), ...extra };
   header.updated_by = who;
   if (!orderId) header.created_by = who;
@@ -484,11 +498,14 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
               FROM order_items WHERE order_id = $1) || '|' || t.grand_total AS f
       FROM v_order_totals t WHERE t.order_id = $1`, [orderId])).rows[0]?.f;
     const before = orderId ? await fingerprint() : null;
+    const snapBefore = preview ? await Revisions.snapshot(db, orderId) : null;
     if (orderId) {
+      // A correction being applied opens the invoiced lines for this one save.
+      if (correction) await db.query('UPDATE orders SET correcting = true WHERE order_id = $1', [orderId]);
       const { rows: [cur] } = await db.query('SELECT status, correcting FROM orders WHERE order_id = $1 FOR UPDATE', [orderId]);
       if (!cur) throw new UserError('Order not found.');
       correcting = cur.correcting && CORRECTABLE.includes(cur.status);
-      if (!EDITABLE.includes(cur.status) && !correcting) {
+      if (!EDITABLE.includes(cur.status) && !correcting && !applying) {
         throw new UserError(`This order is ${STATUS_LABEL[cur.status].toLowerCase()} and can't be edited. Reopen it first.`);
       }
       await db.query(`UPDATE orders SET ${cols.map((c, i) => `${c} = $${i + 1}`).join(', ')}
@@ -600,6 +617,8 @@ async function saveOrder(orderId, body, { who = userName(), extra = {}, keys = n
       await db.query(`UPDATE orders SET customer_decision = NULL, customer_decided_at = NULL, customer_decided_by = NULL,
         customer_decision_note = NULL, customer_decline_reason = NULL WHERE order_id = $1 AND status = 'quote'`, [orderId]);
     }
+    if (after) await after(db, orderId);
+    if (preview) throw new ChangeOrders.Preview(snapBefore, await Revisions.snapshot(db, orderId));
     return orderId;
   });
 }
@@ -705,6 +724,7 @@ router.get('/:id(\\d+)/edit', need('quotes'), async (req, res) => {
       AND color_id IN (SELECT color_id FROM order_items WHERE order_id = $1)`, [order.order_id]);
   order.hidden_colors = hidden;
   order.tax_exempt = order.tax_exempt_effective;
+  if (order.status !== 'quote') order.open_co_no = (await ChangeOrders.openFor(order.order_id))?.co_no || null;
   formPage(res, { title: `Edit ${order.status === 'quote' ? 'quote' : 'order'} ${order.order_number}`, order, catalog: await loadCatalog() });
 });
 
@@ -714,7 +734,22 @@ router.get('/delivery-charge', async (req, res) => res.json(await Delivery.quote
 const saveHandler = (getId) => async (req, res) => {
   try {
     const keys = {};
-    const { rows: [was] } = getId(req) ? await query('SELECT from_portal, hpcm_confirmed_at FROM orders WHERE order_id = $1', [getId(req)]) : { rows: [] };
+    const { rows: [was] } = getId(req) ? await query('SELECT status, from_portal, hpcm_confirmed_at FROM orders WHERE order_id = $1', [getId(req)]) : { rows: [] };
+    // An order (not a quote) changes through a change order (Tyler 2026-12-22).
+    if (was && was.status !== 'quote') {
+      const id = getId(req);
+      const out = await ChangeOrders.propose(id, req.body, userName());
+      // Files picked on existing lines go to those lines; on new lines, to the whole order.
+      for (const sec of req.body.sections || []) {
+        for (const it of sec.items || []) if (it.ckey && Number(it.order_item_id) > 0) keys[it.ckey] = Number(it.order_item_id);
+      }
+      // PO #, notes and the like reach the QuickBooks invoice; a change order only once approved.
+      if (out.kind === 'light') qbo.orderCompleted(id);
+      const note = { none: 'Nothing changed.', light: 'Saved.',
+        change: 'Saved as a change order. The order stays as it was until the change is approved.' }[out.kind];
+      return res.json({ ok: true, redirect: `/orders/${id}?note=${encodeURIComponent(note)}${out.change_order_id ? '#change-order' : ''}`,
+        order_id: id, keys, change_order_id: out.change_order_id || null });
+    }
     const id = await saveOrder(getId(req), req.body, { keys });
     // The office saving a customer's portal quote confirms it for HPCM (Tyler 2026-11-12).
     if (was && was.from_portal && !was.hpcm_confirmed_at) await hpcmConfirm(id);
@@ -788,9 +823,9 @@ router.post('/:id(\\d+)/status', async (req, res) => {
   const back = `/orders/${req.params.id}`;
   // An approved order needs a due date: it's what the shop board sorts by.
   const needBy = isoDate(req.body.need_by);
-  const { rows: [cur] } = await query('SELECT status, need_by FROM orders WHERE order_id = $1', [req.params.id]);
+  const { rows: [cur] } = await query('SELECT status, need_by, current_rev, ordered_on FROM orders WHERE order_id = $1', [req.params.id]);
   if (!cur) return res.status(404).send('Order not found');
-  if (!allowedStatuses(cur.status).includes(status)) {
+  if (!allowedStatuses(cur.status, cur).includes(status)) {
     return res.redirect(`${back}?status_error=${encodeURIComponent('Your account can\'t make that status change. Ask an Admin if you need it.')}`);
   }
   if (APPROVED.includes(status) && !cur.need_by && !needBy) {
@@ -824,6 +859,11 @@ router.post('/:id(\\d+)/status', async (req, res) => {
       return res.redirect(`${back}?status_error=${encodeURIComponent(`Upload a drawing to the ${noDrawing.map((r) => r.name).join(', ')} line${noDrawing.length === 1 ? '' : 's'} (edit the quote) before approving.`)}`);
     }
   }
+  // Not Ready or Completed while a change waits: the shop would finish the old version.
+  if (['ready', 'completed'].includes(status)) {
+    const open = await ChangeOrders.openFor(Number(req.params.id));
+    if (open) return res.redirect(`${back}?status_error=${encodeURIComponent(`Change order CO-${open.co_no} is waiting (${ChangeOrders.stage(open).toLowerCase()}). Approve or withdraw it first.`)}#change-order`);
+  }
   // Ready (or completed without going through Ready) needs a length check photo of every line.
   if (status === 'ready' || (status === 'completed' && !['ready', 'completed'].includes(cur.status))) {
     const missing = await proof.blockingPhotos(Number(req.params.id));
@@ -854,6 +894,13 @@ router.post('/:id(\\d+)/status', async (req, res) => {
       WHERE order_id = $2 AND status <> 'invoiced'`, [status, req.params.id, needBy, userName(), lostReason]);
     // Boots, screws and other supplies come out of stock when the order is completed.
     await syncOrderSupplies(db, Number(req.params.id), userName());
+    // A quote becoming an order: Rev 1, the frozen copy of what was ordered (Tyler 2026-12-22).
+    if (cur.status === 'quote' && APPROVED.includes(status)) await Revisions.approvalRevision(db, Number(req.params.id), userName());
+    // A cancelled order's waiting change goes with it.
+    if (status === 'cancelled') {
+      await db.query(`UPDATE change_orders SET status = 'withdrawn', closed_by = $2, closed_at = now(), close_note = 'Order cancelled'
+        WHERE order_id = $1 AND status = 'open'`, [Number(req.params.id), userName()]);
+    }
   });
   // The QuickBooks invoice is made when the order is Ready (Tyler 2026-11-16), and sent again
   // when it's completed so it has any changes and the order reads Invoiced.
@@ -862,17 +909,134 @@ router.post('/:id(\\d+)/status', async (req, res) => {
   res.redirect(back);
 });
 
+// ---------------------------------------------------------------------------
+// Change orders (Tyler 2026-12-22): sign-offs and approval. Approving is for Admins and
+// Managers (Sales can approve quotes, but not changes to orders).
+// ---------------------------------------------------------------------------
+const canApproveChange = () => ['admin', 'manager'].includes(currentUser()?.role);
+const coRoute = (action) => async (req, res) => {
+  const id = Number(req.params.id);
+  const coId = Number(req.params.co);
+  const back = (q = '') => res.redirect(`/orders/${id}${q}#change-order`);
+  try {
+    const out = await action(id, coId, req.body || {});
+    back(out ? `?note=${encodeURIComponent(out)}` : '');
+  } catch (err) {
+    const msg = dbMessage(err);
+    if (!msg) throw err;
+    back(`?status_error=${encodeURIComponent(msg)}`);
+  }
+};
+router.post('/:id(\\d+)/change-orders/:co(\\d+)/ack', need('production', 'status'), coRoute(async (id, coId, b) => {
+  const dispositions = Object.fromEntries(Object.entries(b).filter(([k]) => k.startsWith('disp_')).map(([k, v]) => [k.slice(5), v]));
+  await ChangeOrders.acknowledge(id, coId, { who: userName(), note: String(b.note || '').trim().slice(0, 500), dispositions });
+  return 'Shop sign-off saved.';
+}));
+router.post('/:id(\\d+)/change-orders/:co(\\d+)/customer-ok', need('quotes', 'approve', 'status'), coRoute(async (id, coId, b) => {
+  await ChangeOrders.customerOk(id, coId, {
+    by: String(b.by || '').trim().slice(0, 200), method: b.method, note: String(b.note || '').trim().slice(0, 500), recordedBy: userName(),
+  });
+  return 'Customer OK saved.';
+}));
+router.post('/:id(\\d+)/change-orders/:co(\\d+)/approve', coRoute(async (id, coId) => {
+  if (!canApproveChange()) throw new UserError('Only an Admin or Manager can approve a change to an order.');
+  const rev = await ChangeOrders.approve(id, coId, userName());
+  // QuickBooks gets the approved order (once it has an invoice), never a change still waiting.
+  qbo.orderCompleted(id);
+  return `Change approved. The order is Rev ${rev} now.`;
+}));
+router.post('/:id(\\d+)/change-orders/:co(\\d+)/close', need('quotes', 'status'), coRoute(async (id, coId, b) => {
+  const status = b.status === 'rejected' ? 'rejected' : 'withdrawn';
+  if (status === 'rejected' && !canApproveChange()) throw new UserError('Only an Admin or Manager can reject a change.');
+  await ChangeOrders.close(id, coId, { who: userName(), status, note: String(b.note || '').trim().slice(0, 500) });
+  return status === 'rejected' ? 'Change rejected. The order stays as it was.' : 'Change withdrawn. The order stays as it was.';
+}));
+
+// Revisions, closed change orders and small edits, at the bottom of the order page.
+async function historySection(o) {
+  if (!o.current_rev) return '';
+  const revs = await Revisions.list(o.order_id);
+  const { rows: cos } = await query("SELECT * FROM change_orders WHERE order_id = $1 AND status <> 'open' ORDER BY co_no DESC", [o.order_id]);
+  const { rows: edits } = await query('SELECT * FROM order_edits WHERE order_id = $1 ORDER BY edit_id DESC LIMIT 50', [o.order_id]);
+  const at = (d) => new Date(d).toLocaleString('en-US', { timeZone: 'America/Denver', dateStyle: 'medium', timeStyle: 'short' });
+  const prices = can('prices');
+  const coLines = new Map();
+  for (const co of cos) coLines.set(co.change_order_id, await ChangeOrders.linesOf(co.change_order_id));
+  return html`<details class="no-print history" id="revisions">
+    <summary><h2 class="inline-h">Revisions &amp; changes <span class="muted small">(Rev ${o.current_rev})</span></h2></summary>
+    <table class="list"><thead><tr><th>Rev</th><th>Made</th><th>Why</th><th>Authorized by</th>${prices ? html`<th class="num">Total</th>` : ''}</tr></thead>
+      <tbody>${revs.slice().reverse().map((r) => html`<tr><td><a href="/orders/${o.order_id}/revisions/${r.rev_no}">Rev ${r.rev_no}</a></td>
+        <td>${at(r.created_at)}${r.created_by ? ` · ${r.created_by}` : ''}</td>
+        <td>${{ approval: 'Ordered', change: 'Change order', correction: 'Correction', backfill: 'Recorded when revisions started' }[r.kind]}${
+          r.change_order_id ? html` (CO-${(cos.find((c) => c.change_order_id === r.change_order_id) || {}).co_no || '?'}): ${r.authorization_note || ''}` : ''}</td>
+        <td>${r.authorized_by || ''}${r.authorization_method ? html` <span class="muted small">${r.authorization_method}</span>` : ''}</td>
+        ${prices ? html`<td class="num">${money(r.grand_total)}</td>` : ''}</tr>`)}</tbody></table>
+    ${cos.map((co) => ChangeOrders.staffBox(o, co, coLines.get(co.change_order_id), { prices }))}
+    ${edits.length ? html`<h3>Small edits</h3><table class="list"><thead><tr><th>When</th><th>Who</th><th>What</th><th>Was</th><th>Now</th></tr></thead>
+      <tbody>${edits.filter((e) => prices || !Revisions.MONEY.has(e.field)).map((e) => html`<tr><td>${at(e.edited_at)}</td><td>${e.edited_by}</td>
+        <td>${e.field_label}</td><td>${e.previous}</td><td>${e.revised}</td></tr>`)}</tbody></table>` : ''}
+  </details>`;
+}
+
+// A revision as it was frozen, and what changed from the one before.
+router.get('/:id(\\d+)/revisions/:rev(\\d+)', async (req, res) => {
+  const id = Number(req.params.id);
+  const r = await Revisions.get(id, Number(req.params.rev));
+  if (!r) return res.status(404).send('Revision not found');
+  const prev = r.rev_no > 1 ? await Revisions.get(id, r.rev_no - 1) : null;
+  const s = r.snapshot;
+  const prices = can('prices');
+  const d = prev ? Revisions.diff(prev.snapshot, s) : null;
+  const o = s.order;
+  res.send(layout({
+    title: `${o.order_number} Rev ${r.rev_no}`, active: '/orders',
+    body: html`
+    <div class="page-head"><h1>${o.order_number} · Rev ${r.rev_no}</h1>
+      <div class="actions"><a class="btn" href="/orders/${id}">Back to the order</a>
+        ${prev ? html`<a class="btn" href="/orders/${id}/revisions/${r.rev_no - 1}">Rev ${r.rev_no - 1}</a>` : ''}
+        ${(await Revisions.get(id, r.rev_no + 1)) ? html`<a class="btn" href="/orders/${id}/revisions/${r.rev_no + 1}">Rev ${r.rev_no + 1}</a>` : ''}
+        <button class="btn" onclick="window.print()">Print</button></div></div>
+    <p class="notice">Frozen copy, ${new Date(r.created_at).toLocaleString('en-US', { timeZone: 'America/Denver', dateStyle: 'medium', timeStyle: 'short' })}:
+      ${{ approval: 'when the quote became an order', change: 'after a change order was approved', correction: 'after a correction was approved', backfill: 'recorded when revisions started (how the order was that day, not the copy from the day it was approved)' }[r.kind]}.
+      ${r.authorized_by ? html`<br>Authorized by <strong>${r.authorized_by}</strong>${r.authorization_method ? ` (${r.authorization_method})` : ''}.` : ''}
+      ${r.authorization_note ? html`<br>${r.authorization_note}` : ''}</p>
+    ${s.authorization && s.authorization.customer_decided_by ? html`<p class="muted small">Original customer authorization: ${s.authorization.customer_decided_by}${
+      s.authorization.placed_in_portal ? ' (placed in the portal)' : ''}${s.authorization.ordered_on ? `, ordered ${date(s.authorization.ordered_on)}` : ''}.</p>` : ''}
+    ${d ? html`<h2>Changes from Rev ${r.rev_no - 1}</h2>${ChangeOrders.changeTable(d.changes.map((c) => ({ ...c, cut_state: null })), { prices, shop: false })}` : ''}
+    <h2>What was ordered</h2>
+    <dl class="sheet-fields">
+      <dt>Customer</dt><dd>${o.customer_name}</dd><dt>Job name</dt><dd>${o.job_name}</dd><dt>PO #</dt><dd>${o.po_number}</dd>
+      <dt>Need by</dt><dd>${date(o.need_by)}</dd><dt>${fulfillLabel(o.fulfillment)}</dt><dd>${o.job_address_text}</dd>
+    </dl>
+    <table class="list"><thead><tr><th>Line</th><th>Section</th><th class="num">Qty</th><th>Length</th><th>Item</th><th>Color</th><th>Width</th><th>Specs</th>
+      ${prices ? html`<th class="num">Price</th><th class="num">Amount</th>` : ''}</tr></thead>
+      <tbody>${s.lines.map((l) => html`<tr><td>${l.line_no}</td><td>${l.section}</td><td class="num">${num(l.pieces)}</td><td>${l.length}</td>
+        <td>${l.product}${l.description ? html`<div class="muted small">${l.description}</div>` : ''}</td><td>${l.color}</td>
+        <td>${l.width_in ? `${num(l.width_in, 3)}"` : ''}</td><td>${[l.pitch && `Pitch ${l.pitch}`, l.dims, l.rib].filter(Boolean).join(' · ')}</td>
+        ${prices ? html`<td class="num">${money(l.unit_price)}</td><td class="num">${money(l.line_total)}</td>` : ''}</tr>`)}</tbody></table>
+    ${prices ? html`<table class="totals"><tr><th>Materials</th><td>${money(s.totals.lines_subtotal)}</td></tr>
+      ${Number(o.delivery_charge) ? html`<tr><th>Delivery</th><td>${money(o.delivery_charge)}</td></tr>` : ''}
+      ${Number(o.setup_charge) ? html`<tr><th>Machine setup</th><td>${money(o.setup_charge)}</td></tr>` : ''}
+      ${Number(o.discount_amount) ? html`<tr><th>Discount</th><td>−${money(o.discount_amount)}</td></tr>` : ''}
+      <tr><th>Tax</th><td>${money(s.totals.tax_amount)}</td></tr><tr><th>Total</th><td>${money(s.totals.grand_total)}</td></tr></table>` : ''}
+    <h2>Drawings</h2>
+    ${s.attachments.length ? html`<ul>${s.attachments.map((a) => html`<li><a href="/orders/${id}/attachments/${a.attachment_id}" target="_blank" rel="noopener">${a.filename}</a>
+      <span class="muted small">${a.order_item_id ? `line ${(s.lines.find((l) => l.order_item_id === a.order_item_id) || {}).line_no || '?'}` : 'whole order'} · fingerprint ${String(a.sha256 || '').slice(0, 12)}</span></li>`)}</ul>`
+    : html`<p class="muted">None.</p>`}`,
+  }));
+});
+
 // Correcting a completed order: open it for one edit (with a reason), Save updates the
 // QuickBooks invoice and locks it again. It doesn't go back through the shop (Tyler 2026-11-30).
-function correctionBox(o, correcting, corrections) {
+function correctionBox(o, correcting, corrections, openCo = null) {
   const history = corrections.length ? html`<p class="muted small no-print">Corrected: ${corrections.map((c) =>
     `${new Date(c.saved_at).toLocaleDateString('en-US', { timeZone: 'America/Denver', dateStyle: 'medium' })} by ${c.started_by || 'someone'} (${c.reason})`
     + (c.total_before != null && c.total_after != null && can('prices') && Number(c.total_before) !== Number(c.total_after)
       ? `, total ${money(c.total_before)} to ${money(c.total_after)}` : '')).join('; ')}</p>` : '';
-  if (!CORRECTABLE.includes(o.status) || !can('status')) return history;
+  if (!CORRECTABLE.includes(o.status) || !can('status') || openCo) return history;
   if (correcting) {
-    return html`<div class="alert no-print"><strong>Being corrected.</strong> Edit the order, fix the lines, and Save. Saving updates
-      ${o.qbo_invoice_id ? 'the QuickBooks invoice' : 'the order (and its QuickBooks invoice once it has one)'} and locks the order again.
+    return html`<div class="alert no-print"><strong>Being corrected.</strong> Edit the order, fix the lines, and Save. Saving makes a correction
+      change order; once an Admin or Manager approves it, the order and ${o.qbo_invoice_id ? 'the QuickBooks invoice' : 'its QuickBooks invoice (once it has one)'} change.
       <a class="btn small primary" href="/orders/${o.order_id}/edit">Edit order</a>
       <form method="post" action="/orders/${o.order_id}/correct/cancel" class="inline"><button class="btn small">Stop without changes</button></form></div>${history}`;
   }
@@ -882,7 +1046,7 @@ function correctionBox(o, correcting, corrections) {
       <button class="btn primary">Open to correct</button>
     </form>
     <p class="muted small">For a completed order with wrong measurements or quantities. It stays completed and doesn't go back to the shop;
-      the QuickBooks invoice gets the changes when you Save.</p></details>${history}`;
+      the QuickBooks invoice gets the changes when the correction is approved.</p></details>${history}`;
 }
 
 router.post('/:id(\\d+)/correct', need('status'), async (req, res) => {
@@ -968,9 +1132,12 @@ router.post('/:id(\\d+)/portal', need('quotes'), async (req, res) => {
 //   Approving a quote: "approve". Moving an approved order along the shop steps:
 //   "production". Anything else (cancel, reopen, back to quote): "status".
 const SHOP_STEPS = ['in_production', 'ready', 'completed'];
-function allowedStatuses(from) {
+// Once a quote is an order it doesn't go back to being a quote: it changes through a change
+// order, or is cancelled (Tyler 2026-12-22). A cancelled quote that was never ordered can reopen.
+function allowedStatuses(from, o = {}) {
   return SETTABLE.filter((to) => {
     if (to === from) return false;
+    if (to === 'quote' && from !== 'quote' && (from !== 'cancelled' || o.current_rev || o.ordered_on)) return false;
     if (can('status')) return true;
     if (from === 'quote') return APPROVED.includes(to) && can('approve');
     return APPROVED.includes(from) && SHOP_STEPS.includes(to) && can('production');
@@ -1031,7 +1198,7 @@ function customerSheet(o, { linePrices = true, totals = true,
         <div class="sheet-brand"><img src="/logo.svg" alt="High Plains Custom Metal">
           805 E Fox Farm Rd Unit B · Cheyenne, WY 82007 · (307) 331-6449</div>
         <div class="sheet-no"><div class="doc-title">${docName.toUpperCase()} ${o.order_number}</div>
-          ${date(quoteDate)}</div>
+          ${o.status !== 'quote' && o.current_rev ? html`<div class="rev-no">Rev ${o.current_rev}</div>` : ''}${date(quoteDate)}</div>
       </div>
       <dl class="sheet-fields">
         <dt>Customer</dt><dd>${o.customer_name}</dd>
@@ -1185,6 +1352,17 @@ router.get('/:id(\\d+)', async (req, res) => {
     await qbo.checkInvoicesPaid(o.order_id).catch(() => {});
     Object.assign(o, (await query('SELECT invoice_balance, invoice_paid_at FROM orders WHERE order_id = $1', [o.order_id])).rows[0]);
   }
+  // Orders from before revisions get their Rev 1 the first time they're opened.
+  if (o.status !== 'quote' && !o.current_rev && await Revisions.ensureRevision(o.order_id)) {
+    o.current_rev = (await query('SELECT current_rev FROM orders WHERE order_id = $1', [o.order_id])).rows[0].current_rev;
+  }
+  // A change waiting for approval, and the lines it holds back from the shop.
+  const openCo = await ChangeOrders.openFor(o.order_id);
+  if (openCo) await tx((db) => ChangeOrders.refresh(db, openCo));
+  const coLines = openCo ? await ChangeOrders.linesOf(openCo.change_order_id) : [];
+  o.held = new Set(coLines.filter((l) => l.spec && l.order_item_id).map((l) => Number(l.order_item_id)));
+  o.open_co = openCo;
+  const heldNos = o.sections.flatMap((s) => s.items).filter((i) => o.held.has(Number(i.order_item_id))).map((i) => i.line_no);
   const correcting = o.correcting && CORRECTABLE.includes(o.status);
   const editable = EDITABLE.includes(o.status) || correcting;
   const { rows: corrections } = await query(`SELECT * FROM order_corrections WHERE order_id = $1 AND saved_at IS NOT NULL
@@ -1217,7 +1395,7 @@ router.get('/:id(\\d+)', async (req, res) => {
           <td>${t.width ? `${CoilNeed.inches(t.width)}"` : html`<span class="muted">not set</span>`}</td>
           <td class="num">${num(t.lf)}'</td></tr>`)}</tbody>
       </table>` : '';
-  const nextStatuses = allowedStatuses(o.status);
+  const nextStatuses = allowedStatuses(o.status, o);
   const prices = can('prices');
   // Each-priced pieces cut to a length are billed in standard lengths: "7.2 × 10'".
   // Sized trim adds the standard width: "18.46 × 13" × 10'".
@@ -1263,7 +1441,12 @@ router.get('/:id(\\d+)', async (req, res) => {
     </div>
     ${req.query.status_error ? html`<div class="alert no-print">${req.query.status_error}</div>` : ''}
     ${req.query.note ? html`<div class="notice no-print">${req.query.note}</div>` : ''}
-    ${correctionBox(o, correcting, corrections)}
+    ${correctionBox(o, correcting, corrections, openCo)}
+    ${openCo ? html`<div id="change-order">${ChangeOrders.staffBox(o, openCo, coLines, {
+    canAck: can('production') || can('status'), canOk: can('quotes') || can('approve') || can('status'),
+    canApprove: canApproveChange(), canWithdraw: can('quotes') || can('status'), prices: can('prices') })}</div>` : ''}
+    ${o.status !== 'quote' && editable && can('quotes') && !openCo ? html`<p class="no-print muted small">This is an order: changes to lines, specs, drawings, prices or delivery
+      become a change order that's approved before the shop or QuickBooks sees them. PO #, notes, contact details and a later Need by save straight away.</p>` : ''}
     ${o.status === 'quote' ? html`<p class="no-print quote-line"><strong>Quote, not an order.</strong> Nothing is bought or made until it's changed to Ordered.</p>` : ''}
     ${portalNote(o)}
     ${o.from_portal ? html`<p class="no-print muted small">The customer wrote this quote in the portal, at price list prices.</p>` : ''}
@@ -1278,8 +1461,10 @@ router.get('/:id(\\d+)', async (req, res) => {
       <div class="sheet-head">
         <div class="sheet-brand"><img src="/logo.svg" alt="High Plains Custom Metal">
           805 E Fox Farm Rd Unit B · Cheyenne, WY 82007 · (307) 331-6449</div>
-        <div class="sheet-no"><div class="doc-title">${docName.toUpperCase()} ${o.order_number}</div>${o.status === 'quote' ? '' : STATUS_LABEL[o.status]}</div>
+        <div class="sheet-no"><div class="doc-title">${docName.toUpperCase()} ${o.order_number}</div>${o.current_rev ? html`<div class="rev-no">Rev ${o.current_rev}</div>` : ''}${o.status === 'quote' ? '' : STATUS_LABEL[o.status]}</div>
       </div>
+      ${heldNos.length ? html`<div class="held-banner">CHANGE PENDING (CO-${openCo.co_no}): ${heldNos.length === 1 ? 'line' : 'lines'} ${heldNos.join(', ')}
+        ${heldNos.length === 1 ? 'is' : 'are'} on hold. Don't make ${heldNos.length === 1 ? 'it' : 'them'} until the change is approved.</div>` : ''}
       <!-- Big enough to find the job in a stack of sheets (Tyler 2026-11-12). -->
       <div class="sheet-key">
         <div class="key key-need"><span>Need by</span><strong>${o.need_by ? html`${weekday(o.need_by)} ${date(o.need_by)}` : '—'}</strong></div>
@@ -1303,7 +1488,7 @@ router.get('/:id(\\d+)', async (req, res) => {
         <thead><tr><th class="num">Qty</th><th>Length</th><th>Panel / profile</th><th>Gauge</th><th>Color</th>
           <th>Width</th><th class="done-col">Done</th></tr></thead>
         <tbody>${s.items.length ? s.items.map((i) => html`
-          <tr class="${i.done_at ? 'line-done' : ''}"><td class="num">${num(i.pieces)}</td><td>${i.length_display}</td>
+          <tr class="${i.done_at ? 'line-done' : ''}${o.held.has(Number(i.order_item_id)) ? ' line-held' : ''}"><td class="num">${num(i.pieces)}</td><td>${i.length_display}</td>
           <td>${i.product_name}${i.rib ? html` <strong class="pitch">${ribText(i)}</strong>` : i.has_rib ? html` <strong class="pitch missing-pitch">Flat / Bead / Striation: ____</strong>` : ''}${i.pitch ? html` <strong class="pitch">Pitch ${i.pitch}</strong>` : i.needs_pitch ? html` <strong class="pitch missing-pitch">Pitch: ____</strong>` : ''}${i.dims ? html` <strong class="pitch">${i.dims}</strong>` : i.needs_dims ? html` <strong class="pitch missing-pitch">Size: top ____ x ____, sides ____</strong>` : ''}${i.description ? html`<div class="muted small">${i.description}</div>` : ''}
             ${i.attachments.length ? html`<div class="small">📎 Drawing below</div>` : ''}</td>
           <td>${i.gauge || ''}</td><td>${i.color_name}</td><td>${sizeCol(i)}</td>
@@ -1357,7 +1542,8 @@ router.get('/:id(\\d+)', async (req, res) => {
     ${photosSection(o, await proof.photosRequired())}
     ${drawingsSection(o)}
     ${rentals}
-    ${production}`,
+    ${production}
+    ${await historySection(o)}`,
     scripts: ['/production.js', '/attachments.js', '/photos.js', '/vendor/pdfjs/pdf.min.js', '/line-pdfs.js'],
   }));
 });
@@ -1451,8 +1637,11 @@ const lineDrawings = (o, i) => lineDrawingRow(i.attachments, { cols: 7, url: (a)
 function drawingsSection(o) {
   const items = o.sections.flatMap((s) => s.items);
   const lineLabel = (a) => (a.order_item_id ? `Line ${a.line_no}: ${a.product_name}` : 'Whole order');
-  const canEdit = o.status !== 'invoiced' && can('drawings');
-  if (!o.attachments.length && !canEdit) return '';
+  const canEdit = (o.status !== 'invoiced' || o.correcting) && o.status !== 'cancelled' && can('drawings');
+  // On an order, drawings are added and removed through a change order (Tyler 2026-12-22).
+  const ordered = o.status !== 'quote';
+  const co = o.open_co;
+  if (!o.attachments.length && !canEdit && !(o.pending_files || []).length) return '';
   return html`
   <section id="drawings" class="drawings${o.attachments.some((a) => !a.order_item_id) ? '' : ' no-print'}">
     <h2>Drawings &amp; files</h2>
@@ -1468,7 +1657,12 @@ function drawingsSection(o) {
         ${a.note ? html`<span>${a.note}</span>` : ''}
         <span class="actions no-print">
           <a class="btn small" href="${url}" target="_blank" rel="noopener">Open full size</a>
-          ${canEdit ? html`<form method="post" action="${url}/delete" class="inline"
+          ${a.retire_change_order_id ? html`<span class="badge badge-cancelled">Comes off with the change order</span>`
+    : canEdit && ordered ? html`<form method="post" action="${url}/delete" class="inline" data-co="${co ? co.co_no : ''}"
+            onsubmit="if (this.dataset.co) return confirm('Add removing this drawing to change order CO-' + this.dataset.co + '?');
+              const r = prompt('Why is this drawing coming off? It comes off once the change order is approved.'); if (!r) return false; this.reason.value = r;">
+            <input type="hidden" name="reason"><button class="btn small">Remove…</button></form>`
+      : canEdit ? html`<form method="post" action="${url}/delete" class="inline"
             onsubmit="return confirm('Remove this drawing?')"><button class="btn small">Remove</button></form>` : ''}
         </span>
       </div>
@@ -1478,8 +1672,20 @@ function drawingsSection(o) {
     : html`<div class="pdf-pages" data-pdf="${url}" data-name="${a.filename}"></div>`}
     </div>`;
   })}
+    ${(o.pending_files || []).length ? html`<div class="pending-files no-print"><h3>Waiting for a change order to be approved</h3>
+      <ul>${o.pending_files.map((a) => html`<li><a href="/orders/${o.order_id}/attachments/${a.attachment_id}" target="_blank" rel="noopener">${a.filename}</a>
+        <span class="muted small">${a.order_item_id ? `line ${a.line_no}` : 'whole order'}${a.uploaded_by ? ` · added by ${a.uploaded_by}` : ''}${a.from_customer ? ' (customer)' : ''}
+          · ${a.change_order_id ? `in ${co && co.change_order_id === a.change_order_id ? `CO-${co.co_no}` : 'a change order'}` : 'not in a change order yet'}</span>
+        ${canEdit ? html`<form method="post" action="/orders/${o.order_id}/attachments/${a.attachment_id}/delete" class="inline"
+          onsubmit="return confirm('Delete this waiting file?')"><button class="btn small">Delete</button></form>` : ''}
+        ${canEdit && !a.change_order_id ? html`<form method="post" action="/orders/${o.order_id}/attachments/${a.attachment_id}/to-change" class="inline">
+          ${co ? '' : html`<input name="reason" required maxlength="1000" placeholder="Why (for the change order)">`}
+          <button class="btn small">${co ? `Add to CO-${co.co_no}` : 'Start a change order with it'}</button></form>` : ''}</li>`)}</ul></div>` : ''}
     ${canEdit ? html`
     <form class="card attach-form no-print" data-action="/orders/${o.order_id}/attachments">
+      ${ordered ? html`<p class="span2 small muted">${co ? `A new drawing goes in change order CO-${co.co_no} and onto the cut sheet once it's approved.`
+    : 'This is an order: a new drawing goes in a change order and onto the cut sheet once it\'s approved.'}</p>
+      ${co ? '' : html`<label>Reason for the change *<input name="reason" required maxlength="1000" placeholder="e.g. customer sent a corrected drip edge"></label>`}` : ''}
       <label>File (PDF, PNG or JPG)<input type="file" name="file" accept="application/pdf,image/png,image/jpeg,image/gif,image/webp" required></label>
       <label>For<select name="line">
         <option value="">Whole order</option>
@@ -1501,17 +1707,25 @@ router.post('/:id(\\d+)/attachments', need('drawings'), express.raw({ type: () =
   let filename = 'drawing';
   try { filename = decodeURIComponent(req.get('x-filename') || '') || filename; } catch { /* keep default */ }
   const lineId = req.query.line ? Number(req.query.line) : null;
-  const { rows: [o] } = await query('SELECT status FROM orders WHERE order_id = $1', [orderId]);
+  const { rows: [o] } = await query('SELECT status, correcting FROM orders WHERE order_id = $1', [orderId]);
   if (!o) return res.status(404).json({ error: 'Order not found' });
-  if (o.status === 'invoiced') return res.status(400).json({ error: 'This order is already invoiced.' });
+  if (o.status === 'invoiced' && !o.correcting) return res.status(400).json({ error: 'This order is already invoiced.' });
   if (lineId) {
     const { rows } = await query('SELECT 1 FROM order_items WHERE order_item_id = $1 AND order_id = $2', [lineId, orderId]);
     if (!rows.length) return res.status(400).json({ error: 'That line isn\'t on this order.' });
   }
+  // On an order (not a quote) a new drawing waits for a change order (Tyler 2026-12-22).
+  const pending = o.status !== 'quote';
   const { rows: [a] } = await query(`
-    INSERT INTO order_attachments (order_id, order_item_id, filename, content_type, byte_size, data, note, uploaded_by)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING attachment_id`,
-  [orderId, lineId, filename.slice(0, 200), type, req.body.length, req.body, (req.query.note || '').trim() || null, userName()]);
+    INSERT INTO order_attachments (order_id, order_item_id, filename, content_type, byte_size, data, note, uploaded_by, pending)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING attachment_id`,
+  [orderId, lineId, filename.slice(0, 200), type, req.body.length, req.body, (req.query.note || '').trim() || null, userName(), pending]);
+  if (pending) {
+    const coId = await ChangeOrders.drawingAdded(a.attachment_id, orderId, { who: userName(), reason: String(req.query.reason || '').trim().slice(0, 1000) });
+    return res.json({ ok: true, attachment_id: a.attachment_id, change_order_id: coId,
+      redirect: `/orders/${orderId}?note=${encodeURIComponent(coId ? 'Drawing added to the change order. It goes on the cut sheet once the change is approved.'
+        : 'Drawing saved, waiting. Add a reason to put it in a change order.')}#${coId ? 'change-order' : 'drawings'}` });
+  }
   res.json({ ok: true, attachment_id: a.attachment_id });
 });
 
@@ -1531,11 +1745,40 @@ router.get('/:id(\\d+)/attachments/:aid(\\d+)', async (req, res) => {
 
 router.post('/:id(\\d+)/attachments/:aid(\\d+)/delete', need('drawings', 'production'), async (req, res) => {
   // Production can remove length check photos; drawings need the drawings permission.
+  // A drawing on an order (not a quote) that isn't waiting on a change is retired through a
+  // change order instead: revisions keep the file (Tyler 2026-12-22).
+  const { rows: [cur] } = await query(`SELECT a.is_proof, a.pending, a.change_order_id, a.filename, o.status FROM order_attachments a JOIN orders o USING (order_id)
+    WHERE a.attachment_id = $1 AND a.order_id = $2`, [req.params.aid, req.params.id]);
+  if (cur && !cur.is_proof && !cur.pending && cur.status !== 'quote' && cur.status !== 'cancelled') {
+    if (!can('drawings')) return res.status(403).send('Not allowed');
+    try {
+      await ChangeOrders.retireDrawing(Number(req.params.aid), Number(req.params.id), { who: userName(), reason: String(req.body.reason || '').trim().slice(0, 1000) });
+    } catch (err) {
+      if (!(err instanceof UserError)) throw err;
+      return res.redirect(`/orders/${req.params.id}?status_error=${encodeURIComponent(err.message)}#drawings`);
+    }
+    return res.redirect(`/orders/${req.params.id}?note=${encodeURIComponent('The drawing comes off once the change order is approved.')}#change-order`);
+  }
   const { rows: [a] } = await query(`DELETE FROM order_attachments a USING orders o
     WHERE a.attachment_id = $1 AND a.order_id = $2 AND o.order_id = a.order_id AND o.status <> 'invoiced'
       AND (a.is_proof OR $3) RETURNING a.is_proof`,
   [req.params.aid, req.params.id, can('drawings')]);
+  // A waiting drawing taken back off its change order.
+  if (a && cur.pending && cur.change_order_id) {
+    await query(`DELETE FROM change_order_lines WHERE co_line_id = (SELECT co_line_id FROM change_order_lines l JOIN change_orders co USING (change_order_id)
+      WHERE l.change_order_id = $1 AND co.status = 'open' AND l.action = 'drawing' AND l.field = 'add' AND l.revised = $2 LIMIT 1)`, [cur.change_order_id, cur.filename]);
+  }
   res.redirect(`/orders/${req.params.id}#${a && a.is_proof ? 'photos' : 'drawings'}`);
+});
+
+// A waiting drawing (say, one the customer sent after ordering) goes into a change order.
+router.post('/:id(\\d+)/attachments/:aid(\\d+)/to-change', need('drawings'), async (req, res) => {
+  const id = Number(req.params.id);
+  const { rows: [a] } = await query('SELECT 1 FROM order_attachments WHERE attachment_id = $1 AND order_id = $2 AND pending AND change_order_id IS NULL',
+    [req.params.aid, id]);
+  if (!a) return res.redirect(`/orders/${id}#drawings`);
+  const coId = await ChangeOrders.drawingAdded(Number(req.params.aid), id, { who: userName(), reason: String(req.body.reason || '').trim().slice(0, 1000) });
+  res.redirect(coId ? `/orders/${id}#change-order` : `/orders/${id}?status_error=${encodeURIComponent('Say why, so the change order keeps a record.')}#drawings`);
 });
 
 // ---------------------------------------------------------------------------
@@ -1765,6 +2008,7 @@ async function productionSection(o, req) {
       <label>Of that, scrap (LF)<input name="scrap_lf" type="number" step="0.1" min="0" placeholder="0"></label>
       <label>By<input name="operator" value="${userName()}"></label>
       <label class="check run-confirm" hidden><input type="checkbox" name="confirm" value="1"> Use this coil anyway</label>
+      ${o.held && o.held.size ? html`<label class="check span2"><input type="checkbox" name="held_ok" value="1"> Cut a line on hold anyway (a change to it is waiting)</label>` : ''}
       <div class="span2 actions"><button class="btn primary">Log run</button></div>
       <p class="span2 muted small"><span class="run-across"></span> Coil feet used fills in as pieces × length
         (for trim with a flat width set, pieces that fit side by side across the coil share the same footage). Change it if more came off the coil,
@@ -1785,6 +2029,7 @@ const shortDate = (d) => new Date(d).toLocaleDateString('en-US', { timeZone: 'Am
 function doneCell(o, i) {
   const mark = i.done_at ? html`<span class="done-mark" title="${i.done_by_name || ''}">${shortDate(i.done_at)} ${i.done_by || ''}</span>` : '';
   if (!canTick(o)) return html`<span class="done-box">${i.done_at ? '☑' : '☐'}</span> ${mark}`;
+  if (!i.done_at && o.held && o.held.has(Number(i.order_item_id))) return html`<span class="held-tag" title="A change to this line is waiting for approval">On hold</span>`;
   return html`<form method="post" action="/orders/${o.order_id}/lines/${i.order_item_id}/done" class="inline done-form">
     <label class="done-label"><input type="checkbox" name="done" value="1" ${i.done_at ? 'checked' : ''}
       onchange="this.form.submit()" aria-label="Line ${i.line_no} done"> ${mark}</label>
@@ -1797,6 +2042,9 @@ router.post('/:id(\\d+)/lines/:line(\\d+)/done', async (req, res) => {
   const { rows: [o] } = await query('SELECT order_id, status FROM orders WHERE order_id = $1', [orderId]);
   if (!o) return res.status(404).send('Order not found');
   if (!canTick(o)) return res.redirect(`${back}?status_error=${encodeURIComponent('Lines can be ticked done once the order is confirmed.')}`);
+  if (req.body.done === '1' && (await ChangeOrders.heldLines(orderId)).has(Number(req.params.line))) {
+    return res.redirect(`${back}?status_error=${encodeURIComponent('That line is on hold: a change to it is waiting for approval.')}#change-order`);
+  }
   const name = userName();
   await tx(async (db) => {
     if (req.body.done === '1') {
@@ -1842,6 +2090,10 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
   }
   if (problems.length && b.confirm !== '1') {
     return back(`Check the coil: ${problems.join(', and ')}. Tick "Use this coil anyway" if that's right.`);
+  }
+  // A line a waiting change order touches is on hold (Tyler 2026-12-22).
+  if ((await ChangeOrders.heldLines(orderId)).has(Number(line.order_item_id)) && b.held_ok !== '1') {
+    return back(`Line ${line.line_no} is on hold: a change to it is waiting for approval. Tick "Cut a line on hold anyway" only if the office said to.`);
   }
 
   const typed = Number(b.lf_used);

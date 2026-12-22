@@ -737,7 +737,8 @@ async function invoiceBody(o) {
     CustomerRef: { value: o.qbo_customer_id },
     Line,
     ...(memo ? { CustomerMemo: { value: cut(memo, 1000) } } : {}),
-    PrivateNote: cut([`From the CRM, order ${o.order_number}`, o.internal_notes].filter(Boolean).join('\n'), 4000),
+    // Which revision of the order the invoice is (Tyler 2026-12-22).
+    PrivateNote: cut([`From the CRM, order ${o.order_number}${o.current_rev ? `, CRM Rev ${o.current_rev}` : ''}`, o.internal_notes].filter(Boolean).join('\n'), 4000),
     ...(email ? { BillEmail: { Address: cut(email, 100) } } : {}),
     ...(Number(o.deposit_amount) > 0 ? { Deposit: round2(o.deposit_amount) } : {}),
     // Invoicing a quote that came from a QuickBooks estimate closes that estimate.

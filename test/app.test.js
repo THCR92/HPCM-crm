@@ -54,6 +54,17 @@ const post = (path, body) => fetch(base + path, {
 const addPhotos = (orderId) => query(`INSERT INTO order_attachments (order_id, order_item_id, filename, content_type, byte_size, data, is_proof)
   SELECT order_id, order_item_id, 'tape.jpg', 'image/jpeg', 1, '\\x00', true FROM order_items WHERE order_id = $1`, [orderId]);
 const productId = async (sku) => (await query('SELECT product_id FROM products WHERE sku = $1', [sku])).rows[0].product_id;
+// Editing an order (not a quote) makes a change order (Tyler 2026-12-22). For tests about
+// something else: save with a reason, sign it off and approve it, as the shop, customer and an Admin.
+async function changeOrder(id, body, reason = 'Test change') {
+  const out = await (await post(`/orders/${id}`, { ...body, change_reason: reason })).json();
+  if (!out.ok || !out.change_order_id) return out;
+  await query(`UPDATE change_orders SET production_ack_by = 'Test shop', production_ack_at = now(),
+      customer_ok_by = 'Test customer', customer_ok_at = now(), customer_ok_method = 'phone' WHERE change_order_id = $1`, [out.change_order_id]);
+  const res = await fetch(`${base}/orders/${id}/change-orders/${out.change_order_id}/approve`, { method: 'POST', redirect: 'manual' });
+  const where = decodeURIComponent(res.headers.get('location') || '');
+  return { ...out, approved: /Change approved/.test(where), where };
+}
 
 test('main pages load', async () => {
   for (const p of ['/orders', '/orders?tab=all', '/orders/new', '/customers', '/customers/new', '/products', '/colors']) {
@@ -151,7 +162,9 @@ test('a completed or invoiced order can be corrected: one edit with a reason, th
   for (const status of ['invoiced', 'completed']) {
     await query("UPDATE orders SET status = $2, need_by = current_date, completed_at = now() WHERE order_id = $1", [id, status]);
     const [line] = (await query('SELECT order_item_id FROM order_items WHERE order_id = $1', [id])).rows;
-    const fixed = { ...order, sections: [{ area: 'wall', items: [{ ...order.sections[0].items[0], order_item_id: line.order_item_id, length_in: 148 }] }] };
+    const len = status === 'invoiced' ? 148 : 146;
+    const was = order.sections[0].items[0].length_in;
+    const fixed = { ...order, sections: [{ area: 'wall', items: [{ ...order.sections[0].items[0], order_item_id: line.order_item_id, length_in: len }] }] };
     // Locked until someone opens it to correct.
     assert.strictEqual((await post(`/orders/${id}`, fixed)).status, 400);
     assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /Correct this order/);
@@ -161,17 +174,26 @@ test('a completed or invoiced order can be corrected: one edit with a reason, th
     assert.match(open.headers.get('location'), new RegExp(`/orders/${id}/edit$`));
     assert.strictEqual((await fetch(`${base}/orders/${id}/edit`, { redirect: 'manual' })).status, 200);
     assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /Being corrected/);
+    // Saving makes a correction change order (Tyler 2026-12-22): the order locks again and
+    // keeps its lines until an Admin or Manager approves it. Shorter panels cost less, so no customer OK.
     const out = await (await post(`/orders/${id}`, fixed)).json();
     assert.ok(out.ok, out.error);
+    assert.ok(out.change_order_id);
     const { rows: [after] } = await query('SELECT status, correcting FROM orders WHERE order_id = $1', [id]);
     assert.deepStrictEqual([after.status, after.correcting], [status, false]);
-    assert.strictEqual((await query('SELECT length_in FROM order_items WHERE order_id = $1', [id])).rows[0].length_in, 148);
+    assert.strictEqual((await query('SELECT length_in FROM order_items WHERE order_id = $1', [id])).rows[0].length_in, was);
+    const { rows: [co] } = await query('SELECT kind, needs_production, needs_customer, reason FROM change_orders WHERE change_order_id = $1', [out.change_order_id]);
+    assert.deepStrictEqual([co.kind, co.needs_production, co.needs_customer, co.reason], ['correction', false, false, 'Panels were 12\' 4"']);
+    const ok = await fetch(`${base}/orders/${id}/change-orders/${out.change_order_id}/approve`, { method: 'POST', redirect: 'manual' });
+    assert.match(decodeURIComponent(ok.headers.get('location')), /Change approved/);
+    assert.strictEqual((await query('SELECT length_in FROM order_items WHERE order_id = $1', [id])).rows[0].length_in, len);
+    assert.strictEqual((await query('SELECT correcting FROM orders WHERE order_id = $1', [id])).rows[0].correcting, false);
     // Locked again, with a record of the correction.
     assert.strictEqual((await post(`/orders/${id}`, fixed)).status, 400);
     const { rows: [rec] } = await query('SELECT reason, total_before, total_after FROM order_corrections WHERE order_id = $1 ORDER BY correction_id DESC LIMIT 1', [id]);
     assert.strictEqual(rec.reason, 'Panels were 12\' 4"');
-    assert.ok(Number(rec.total_after) < Number(rec.total_before) || status === 'completed');
-    order.sections[0].items[0].length_in = 148;
+    assert.ok(Number(rec.total_after) < Number(rec.total_before));
+    order.sections[0].items[0].length_in = len;
   }
   // Stop without changes: locked again, nothing recorded.
   await fetch(`${base}/orders/${id}/correct`, { method: 'POST', redirect: 'manual', body: new URLSearchParams({ reason: 'oops' }) });
@@ -1246,7 +1268,7 @@ test('barcodes: labels print, scans open the right page, pack and check catches 
   // Editing an order clears its checks.
   await form(`/orders/${b.id}/status`, { status: 'confirmed' });
   await form(`/orders/${b.id}/pack`, { code: `L${b.lines[0]}` });
-  await post(`/orders/${b.id}`, { customer_id: c.customer_id, need_by: '2030-01-01', sections: [{ area: 'wall', items: [
+  await changeOrder(b.id, { customer_id: c.customer_id, need_by: '2030-01-01', sections: [{ area: 'wall', items: [
     { order_item_id: b.lines[0], product_id: await productId('PNL-PBR-26'), pieces: 5, length_in: 150, unit_price: 5 }] }] });
   const { rows: [cleared] } = await query('SELECT count(*)::int AS n FROM order_items WHERE order_id = $1 AND packed_at IS NOT NULL', [b.id]);
   assert.strictEqual(cleared.n, 0);
@@ -2549,8 +2571,10 @@ test('run on site is charged like delivery; standing seam and Board & Batten quo
   // An order placed before the fee existed doesn't pick it up when edited.
   out = await (await post('/orders', order({ fulfillment: 'pickup' }))).json();
   await query("UPDATE orders SET setup_charge = NULL, status = 'confirmed', need_by = '2099-01-01' WHERE order_id = $1", [out.order_id]);
-  out = await (await post(`/orders/${out.order_id}`, order({ fulfillment: 'pickup' }))).json();
-  assert.ok(out.ok, out.error);
+  const before = order({ fulfillment: 'pickup', need_by: '2099-01-01' });
+  before.sections[0].items[0].pieces += 1;
+  out = await changeOrder(out.order_id, before);
+  assert.ok(out.approved, out.where || out.error);
   assert.strictEqual((await totals(out.order_id)).setup_charge, null);
 });
 
@@ -2999,4 +3023,189 @@ test('item settings add a gauge with its own price, and hide one (Tyler 2026-12-
   await fetch(`${base}/admin/products/${f.product_id}/gauges`, { method: 'POST', body: form({ gauge: '28', price: '3.10' }), redirect: 'manual' });
   const { rows: [t] } = await query("SELECT price_per_flat_in FROM products WHERE name = 'Fascia 28 GA'");
   assert.strictEqual(Number(t.price_per_flat_in), 3.1);
+});
+
+test('change orders: Rev 1 when ordered; changes wait for the shop, the customer and an Admin; small edits save (Tyler 2026-12-22)', async () => {
+  const form = (path, body, cookie) => fetch(base + path, { method: 'POST', redirect: 'manual', body: new URLSearchParams(body || {}),
+    ...(cookie ? { headers: { cookie } } : {}) });
+  const where = (res) => decodeURIComponent(res.headers.get('location') || '');
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('CO ' || gen_random_uuid()) RETURNING customer_id");
+  const pbr = await productId('PNL-PBR-26');
+  const trim = await productId('TRM-CUST-26');
+  const body = (items, extra = {}) => ({ customer_id: c.customer_id, job_name: 'Barn', po_number: 'PO-1', need_by: '2030-06-10',
+    accessories_checked: true, closures: 'none', auto_screws: false, sections: [{ area: 'wall', items }], ...extra });
+  // A quote edits freely: no change order.
+  let out = await (await post('/orders', body([{ product_id: pbr, pieces: 4, length_in: 150, unit_price: 5 }]))).json();
+  const id = out.order_id;
+  out = await (await post(`/orders/${id}`, body([{ product_id: pbr, pieces: 4, length_in: 150, unit_price: 5 },
+    { product_id: trim, pieces: 2, length_in: 120, width_in: 12, unit_price: 40.8 }]))).json();
+  assert.ok(out.ok && !out.change_order_id, out.error);
+  assert.strictEqual((await query('SELECT count(*)::int AS n FROM order_revisions WHERE order_id = $1', [id])).rows[0].n, 0);
+  await query(`INSERT INTO order_attachments (order_id, filename, content_type, byte_size, data) VALUES ($1, 'plan.png', 'image/png', 3, '\\x010203')`, [id]);
+  const lines = async () => (await query('SELECT order_item_id, pieces, length_in, done_at FROM order_items WHERE order_id = $1 ORDER BY line_no', [id])).rows;
+  const [panel, strip] = await lines();
+  const items = (over = {}) => [{ order_item_id: panel.order_item_id, product_id: pbr, pieces: 4, length_in: 150, unit_price: 5, ...over.panel },
+    { order_item_id: strip.order_item_id, product_id: trim, pieces: 2, length_in: 120, width_in: 12, unit_price: 40.8, ...over.strip }];
+
+  // Ordered: Rev 1, a frozen copy with the drawing's fingerprint and who authorized it.
+  await form(`/orders/${id}/status`, { status: 'confirmed' });
+  let { rows: [o] } = await query('SELECT current_rev, status FROM orders WHERE order_id = $1', [id]);
+  assert.deepStrictEqual([o.current_rev, o.status], [1, 'confirmed']);
+  const { rows: [rev1] } = await query('SELECT kind, snapshot, authorization_method FROM order_revisions WHERE order_id = $1 AND rev_no = 1', [id]);
+  assert.strictEqual(rev1.kind, 'approval');
+  assert.strictEqual(rev1.snapshot.lines.length, 2);
+  assert.strictEqual(rev1.snapshot.attachments[0].sha256, '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81');
+  assert.match(rev1.authorization_method, /Ordered by the office/);
+  await assert.rejects(query('UPDATE order_revisions SET kind = $2 WHERE order_id = $1', [id, 'change']), /permanent record/);
+  await assert.rejects(query('DELETE FROM order_revisions WHERE order_id = $1', [id]), /permanent record/);
+  let page = await (await fetch(`${base}/orders/${id}`)).text();
+  assert.match(page, /class="rev-no">Rev 1</);
+  // No going back to a quote once it's ordered.
+  assert.doesNotMatch(page, /<option value="quote">/);
+  assert.match(where(await form(`/orders/${id}/status`, { status: 'quote' })), /can't make that status change/);
+
+  // Small edits save straight away and are logged: PO #, notes, a later Need by.
+  out = await (await post(`/orders/${id}`, body(items(), { po_number: 'PO-2', need_by: '2030-06-20', internal_notes: 'Side door' }))).json();
+  assert.ok(out.ok && !out.change_order_id, out.error);
+  ({ rows: [o] } = await query('SELECT po_number, need_by, internal_notes, current_rev FROM orders WHERE order_id = $1', [id]));
+  assert.deepStrictEqual([o.po_number, o.need_by, o.internal_notes, o.current_rev], ['PO-2', '2030-06-20', 'Side door', 1]);
+  const { rows: edits } = await query('SELECT field, previous, revised FROM order_edits WHERE order_id = $1 ORDER BY edit_id', [id]);
+  assert.deepStrictEqual(edits.map((e) => e.field).sort(), ['internal_notes', 'need_by', 'po_number']);
+  assert.ok(edits.some((e) => e.field === 'po_number' && e.previous === 'PO-1' && e.revised === 'PO-2'));
+  // An earlier Need by is a change order.
+  out = await (await post(`/orders/${id}`, body(items(), { po_number: 'PO-2', need_by: '2030-06-01', internal_notes: 'Side door' }))).json();
+  assert.match(out.error, /Say why this order is changing/);
+
+  // The shop already made the trim line.
+  await form(`/orders/${id}/lines/${strip.order_item_id}/done`, { done: '1' });
+  assert.ok((await lines())[1].done_at);
+  // A material change: no reason, no change order.
+  const change = body(items({ panel: { pieces: 6 }, strip: { length_in: 126 } }), { po_number: 'PO-2', need_by: '2030-06-20', internal_notes: 'Side door' });
+  out = await (await post(`/orders/${id}`, change)).json();
+  assert.match(out.error, /Say why/);
+  out = await (await post(`/orders/${id}`, { ...change, change_reason: 'Customer added 2 panels; trim 10\' 6"' })).json();
+  assert.ok(out.ok && out.change_order_id, out.error);
+  const coId = out.change_order_id;
+  // The order itself hasn't changed; the lines it touches are on hold.
+  assert.deepStrictEqual((await lines()).map((l) => [Number(l.pieces), Number(l.length_in)]), [[4, 150], [2, 120]]);
+  let { rows: [co] } = await query('SELECT * FROM change_orders WHERE change_order_id = $1', [coId]);
+  assert.deepStrictEqual([co.status, co.kind, co.base_rev, co.needs_production, co.needs_customer], ['open', 'change', 1, true, true]);
+  assert.ok(Number(co.total_after) > Number(co.total_before));
+  const { rows: coLines } = await query('SELECT order_item_id, field, previous, revised, cut_state FROM change_order_lines WHERE change_order_id = $1 ORDER BY sort', [coId]);
+  assert.ok(coLines.some((l) => l.field === 'pieces' && l.previous === '4' && l.revised === '6' && l.cut_state === 'not_started'));
+  assert.ok(coLines.some((l) => l.field === 'length' && l.previous === "10' 0\"" && l.revised === "10' 6\"" && l.cut_state === 'done'));
+  page = await (await fetch(`${base}/orders/${id}`)).text();
+  assert.match(page, /CHANGE PENDING \(CO-1\): lines 1, 2/);
+  assert.match(page, /Change order CO-1/);
+  assert.match(page, /Waiting on the shop and the customer/);
+  assert.match(page, /name="disp_\d+"/);
+  // Held lines can't be ticked done; the order can't be Ready; a second change waits its turn.
+  assert.match(where(await form(`/orders/${id}/lines/${panel.order_item_id}/done`, { done: '1' })), /on hold/);
+  assert.match(where(await form(`/orders/${id}/status`, { status: 'ready' })), /CO-1 is waiting/);
+  out = await (await post(`/orders/${id}`, { ...body(items({ panel: { pieces: 9 } }), { po_number: 'PO-2', need_by: '2030-06-20', internal_notes: 'Side door' }), change_reason: 'More' })).json();
+  assert.match(out.error, /CO-1 is already waiting/);
+  // The waiting list counts it.
+  assert.ok((await query(`SELECT 1 FROM orders o WHERE o.order_id = $1 AND ${require('../src/waiting').WAITING}`, [id])).rowCount);
+
+  // Approving needs the shop and the customer first, and an Admin or Manager.
+  assert.match(where(await form(`/orders/${id}/change-orders/${coId}/approve`)), /needs the shop and the customer/);
+  const sales = await signIn('sales');
+  assert.match(where(await form(`/orders/${id}/change-orders/${coId}/approve`, {}, sales)), /Only an Admin or Manager/);
+  // The shop says what happens to the trim already made.
+  assert.match(where(await form(`/orders/${id}/change-orders/${coId}/ack`, { note: 'ok' })), /Pick Recut, Put in stock or Scrap/);
+  assert.match(where(await form(`/orders/${id}/change-orders/${coId}/ack`, { note: 'ok', [`disp_${strip.order_item_id}`]: 'scrap' })), /Shop sign-off saved/);
+  // The customer OKs it in the portal.
+  await query('UPDATE customers SET portal_enabled = true WHERE customer_id = $1', [c.customer_id]);
+  const { rows: [l] } = await query(`INSERT INTO customer_logins (customer_id, full_name, email, password_hash, role)
+    VALUES ($1, 'Cora', 'cora-' || gen_random_uuid() || '@example.com', 'x', 'admin') RETURNING login_id`, [c.customer_id]);
+  const sid = `ptest-co-${l.login_id}`;
+  await query("INSERT INTO customer_sessions (session_id, login_id, expires_at) VALUES ($1, $2, now() + interval '1 day')", [sid, l.login_id]);
+  const cookie = `hpcm_portal=${sid}`;
+  const portal = await (await fetch(`${base}/portal/orders/${id}`, { headers: { cookie } })).text();
+  assert.match(portal, /Change to your order: needs your OK/);
+  assert.doesNotMatch(portal, /Side door/);
+  assert.match(where(await form(`/portal/orders/${id}/changes/${coId}`, { answer: 'ok' }, cookie)), /Tick the box/);
+  await form(`/portal/orders/${id}/changes/${coId}`, { answer: 'ok', checked: '1' }, cookie);
+  ({ rows: [co] } = await query('SELECT * FROM change_orders WHERE change_order_id = $1', [coId]));
+  assert.deepStrictEqual([co.customer_ok_method, /^Cora/.test(co.customer_ok_by)], ['portal', true]);
+  // Approved: the order takes the change, becomes Rev 2, and the old revision is untouched.
+  assert.match(where(await form(`/orders/${id}/change-orders/${coId}/approve`)), /Rev 2/);
+  assert.deepStrictEqual((await lines()).map((l) => [Number(l.pieces), Number(l.length_in)]), [[6, 150], [2, 126]]);
+  ({ rows: [o] } = await query('SELECT current_rev, po_number, internal_notes, customer_decided_by FROM orders WHERE order_id = $1', [id]));
+  assert.deepStrictEqual([o.current_rev, o.po_number, o.internal_notes], [2, 'PO-2', 'Side door']);
+  ({ rows: [co] } = await query('SELECT status, applied_rev, approved_by FROM change_orders WHERE change_order_id = $1', [coId]));
+  assert.deepStrictEqual([co.status, co.applied_rev], ['approved', 2]);
+  const { rows: revs } = await query('SELECT rev_no, kind, snapshot, authorized_by FROM order_revisions WHERE order_id = $1 ORDER BY rev_no', [id]);
+  assert.deepStrictEqual(revs.map((r) => [r.rev_no, r.kind]), [[1, 'approval'], [2, 'change']]);
+  assert.strictEqual(Number(revs[0].snapshot.lines[0].pieces), 4);
+  assert.strictEqual(Number(revs[1].snapshot.lines[0].pieces), 6);
+  assert.match(revs[1].authorized_by, /^Cora/);
+  assert.strictEqual((await query("SELECT disposition FROM change_order_lines WHERE change_order_id = $1 AND field = 'length'", [coId])).rows[0].disposition, 'scrap');
+  page = await (await fetch(`${base}/orders/${id}`)).text();
+  assert.match(page, /class="rev-no">Rev 2</);
+  assert.doesNotMatch(page, /CHANGE PENDING/);
+  const revPage = await (await fetch(`${base}/orders/${id}/revisions/2`)).text();
+  assert.match(revPage, /Changes from Rev 1/);
+  assert.match(revPage, /Customer added 2 panels/);
+  // Revision numbers on the production papers.
+  assert.match(await (await fetch(`${base}/labels/order/${id}`)).text(), /Rev 2/);
+  assert.match(await (await fetch(`${base}/board`)).text(), new RegExp(`${(await query('SELECT order_number FROM orders WHERE order_id = $1', [id])).rows[0].order_number} <span class="rev">Rev 2`));
+  assert.match(await (await fetch(`${base}/orders/${id}/customer`)).text(), /Rev 2/);
+
+  // Drawings on an order: a new one waits in a change order, a removed one is retired, not deleted.
+  const up = (reason) => fetch(`${base}/orders/${id}/attachments?${new URLSearchParams(reason ? { reason } : {})}`, {
+    method: 'POST', headers: { 'Content-Type': 'image/png', 'X-Filename': 'new.png' }, body: Buffer.from([4, 5, 6]) });
+  let res = await (await up()).json();
+  assert.ok(res.ok && !res.change_order_id);
+  assert.strictEqual((await query('SELECT pending FROM order_attachments WHERE attachment_id = $1', [res.attachment_id])).rows[0].pending, true);
+  assert.doesNotMatch(await (await fetch(`${base}/orders/${id}`)).text(), /<img src="\/orders\/\d+\/attachments\/\d+" alt="new.png"/);
+  const waiting = res.attachment_id;
+  const { rows: [plan] } = await query("SELECT attachment_id FROM order_attachments WHERE order_id = $1 AND filename = 'plan.png'", [id]);
+  assert.match(where(await form(`/orders/${id}/attachments/${plan.attachment_id}/delete`, {})), /Say why the drawing is coming off/);
+  assert.match(where(await form(`/orders/${id}/attachments/${plan.attachment_id}/delete`, { reason: 'New plan' })), /comes off once the change order is approved/);
+  const co2 = (await query("SELECT change_order_id, needs_customer FROM change_orders WHERE order_id = $1 AND status = 'open'", [id])).rows[0];
+  assert.ok(co2.needs_customer);
+  await form(`/orders/${id}/attachments/${waiting}/to-change`, {});
+  assert.strictEqual(Number((await query('SELECT change_order_id FROM order_attachments WHERE attachment_id = $1', [waiting])).rows[0].change_order_id), Number(co2.change_order_id));
+  // Withdrawn: nothing changes; the new drawing waits on its own again.
+  assert.match(where(await form(`/orders/${id}/change-orders/${co2.change_order_id}/close`, { status: 'withdrawn', note: 'Not yet' })), /withdrawn/);
+  assert.deepStrictEqual((await query('SELECT retired_at, retire_change_order_id FROM order_attachments WHERE attachment_id = $1', [plan.attachment_id])).rows[0], { retired_at: null, retire_change_order_id: null });
+  assert.strictEqual((await query('SELECT change_order_id FROM order_attachments WHERE attachment_id = $1', [waiting])).rows[0].change_order_id, null);
+  // Again, through to approval (an OK recorded by the office this time).
+  await form(`/orders/${id}/attachments/${plan.attachment_id}/delete`, { reason: 'New plan' });
+  const co3 = (await query("SELECT change_order_id FROM change_orders WHERE order_id = $1 AND status = 'open'", [id])).rows[0].change_order_id;
+  await form(`/orders/${id}/attachments/${waiting}/to-change`, {});
+  assert.match(where(await form(`/orders/${id}/change-orders/${co3}/customer-ok`, { by: 'Bob at the job', method: 'phone' })), /Customer OK saved/);
+  await query("UPDATE change_orders SET production_ack_by = 'Shop', production_ack_at = now() WHERE change_order_id = $1", [co3]);
+  assert.match(where(await form(`/orders/${id}/change-orders/${co3}/approve`)), /Rev 3/);
+  const { rows: files } = await query('SELECT filename, pending, retired_at FROM order_attachments WHERE order_id = $1 AND NOT is_proof ORDER BY attachment_id', [id]);
+  assert.deepStrictEqual(files.map((f) => [f.filename, f.pending, Boolean(f.retired_at)]), [['plan.png', false, true], ['new.png', false, false]]);
+  const { rows: [rev3] } = await query('SELECT snapshot FROM order_revisions WHERE order_id = $1 AND rev_no = 3', [id]);
+  assert.deepStrictEqual(rev3.snapshot.attachments.map((a) => a.filename), ['new.png']);
+  assert.deepStrictEqual(revs[0].snapshot.attachments.map((a) => a.filename), ['plan.png']);
+
+  // A cheaper price only: no shop or customer sign-off needed, but still an Admin's approval.
+  out = await (await post(`/orders/${id}`, { ...body(items({ panel: { pieces: 6, unit_price: 4.5 }, strip: { length_in: 126 } }),
+    { po_number: 'PO-2', need_by: '2030-06-20', internal_notes: 'Side door' }), change_reason: 'Price match' })).json();
+  ({ rows: [co] } = await query('SELECT needs_production, needs_customer FROM change_orders WHERE change_order_id = $1', [out.change_order_id]));
+  assert.deepStrictEqual([co.needs_production, co.needs_customer], [false, false]);
+  assert.match(where(await form(`/orders/${id}/change-orders/${out.change_order_id}/approve`)), /Rev 4/);
+  // Runs logged now are marked with the revision they were cut from.
+  assert.strictEqual((await query('SELECT current_rev FROM orders WHERE order_id = $1', [id])).rows[0].current_rev, 4);
+
+  // An order from before revisions gets Rev 1 (marked as recorded later) when it's opened.
+  const old = (await (await post('/orders', body([{ product_id: pbr, pieces: 1, length_in: 100, unit_price: 5 }]))).json()).order_id;
+  await query("UPDATE orders SET status = 'in_production', ordered_on = current_date WHERE order_id = $1", [old]);
+  await fetch(`${base}/orders/${old}`);
+  const { rows: [bf] } = await query('SELECT rev_no, kind FROM order_revisions WHERE order_id = $1', [old]);
+  assert.deepStrictEqual([bf.rev_no, bf.kind], [1, 'backfill']);
+  // In production, any spec change needs the shop's sign-off even if the line isn't started.
+  const [oldLine] = (await query('SELECT order_item_id FROM order_items WHERE order_id = $1', [old])).rows;
+  out = await (await post(`/orders/${old}`, { ...body([{ order_item_id: oldLine.order_item_id, product_id: pbr, pieces: 2, length_in: 100, unit_price: 5 }]),
+    change_reason: 'One more' })).json();
+  ({ rows: [co] } = await query('SELECT needs_production, needs_customer FROM change_orders WHERE change_order_id = $1', [out.change_order_id]));
+  assert.deepStrictEqual([co.needs_production, co.needs_customer], [true, true]);
+  // Cancelling the order withdraws its waiting change.
+  await form(`/orders/${old}/status`, { status: 'cancelled' });
+  assert.strictEqual((await query('SELECT status FROM change_orders WHERE change_order_id = $1', [out.change_order_id])).rows[0].status, 'withdrawn');
 });

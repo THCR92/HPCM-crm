@@ -6,7 +6,9 @@ const VALID_UNTIL = "COALESCE(o.quote_expires_on, (o.created_at AT TIME ZONE 'Am
 const TODAY = "(now() AT TIME ZONE 'America/Denver')::date";
 const EXPIRED = `(o.status = 'quote' AND ${VALID_UNTIL} < ${TODAY})`;
 const WAITING = `((o.status = 'quote' AND NOT ${EXPIRED} AND o.from_portal AND o.hpcm_confirmed_at IS NULL)
-  OR (o.placed_in_portal AND o.staff_seen_at IS NULL AND o.status IN ('confirmed', 'in_production', 'ready')))`;
+  OR (o.placed_in_portal AND o.staff_seen_at IS NULL AND o.status IN ('confirmed', 'in_production', 'ready'))
+  -- A change order waiting for a sign-off or approval (Tyler 2026-12-22).
+  OR EXISTS (SELECT 1 FROM change_orders co WHERE co.order_id = o.order_id AND co.status = 'open'))`;
 // Confirmed by HPCM: a quote the office wrote, or a portal quote the office confirmed.
 const hpcmOk = (o) => !o.from_portal || Boolean(o.hpcm_confirmed_at);
 

@@ -97,3 +97,6 @@ aside .panel + .panel { margin-top: 1vw; }
   .next td.what { border-left: 10px solid transparent; }
   .next .cust { flex-basis: 100%; order: 3; }
 }
+/* Revisions and change orders (Tyler 2026-12-22). */
+.rev { font-size: .6em; font-weight: 600; opacity: .75; }
+.pill.held { background: #c0392b; color: #fff; }
