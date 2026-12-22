@@ -11,6 +11,7 @@ const MaterialOrders = require('../material-orders');
 const Reservations = require('../reservations');
 const WorkOrders = require('../work-orders');
 const Controls = require('../controls');
+const OrderStatus = require('../order-status');
 const TrimPrice = require('../../public/trim-price');
 const CoilNeed = require('../../public/coil-need');
 const qbo = require('../qbo');
@@ -867,18 +868,11 @@ router.post('/:id(\\d+)/status', async (req, res) => {
       return res.redirect(`${back}?status_error=${encodeURIComponent(`Upload a drawing to the ${noDrawing.map((r) => r.name).join(', ')} line${noDrawing.length === 1 ? '' : 's'} (edit the quote) before approving.`)}`);
     }
   }
-  // Not Ready or Completed while a change waits: the shop would finish the old version.
+  // Not Ready or Completed while a change waits or a work order isn't finished: checked again
+  // inside the save with the order locked (src/order-status.js), this is the quick answer.
   if (['ready', 'completed'].includes(status)) {
     const open = await ChangeOrders.openFor(Number(req.params.id));
     if (open) return res.redirect(`${back}?status_error=${encodeURIComponent(`Change order CO-${open.co_no} is waiting (${ChangeOrders.stage(open).toLowerCase()}). Approve or withdraw it first.`)}#change-order`);
-  }
-  // A work order that was started has to pass quality control first (Tyler 2026-12-22).
-  if (['ready', 'completed'].includes(status)) {
-    const { rows: open } = await query(`SELECT w.seq, w.status FROM work_orders w WHERE w.order_id = $1 AND w.status = ANY($2) ORDER BY w.seq`,
-      [Number(req.params.id), WorkOrders.STARTED]);
-    if (open.length) {
-      return res.redirect(`${back}?status_error=${encodeURIComponent(`Work order ${open.map((w) => `W${w.seq} (${WorkOrders.STATUS_LABEL[w.status].toLowerCase()})`).join(', ')} has to pass QC first.`)}#work-orders`);
-    }
   }
   // Ready (or completed without going through Ready) needs a length check photo of every line.
   if (status === 'ready' || (status === 'completed' && !['ready', 'completed'].includes(cur.status))) {
@@ -893,11 +887,14 @@ router.post('/:id(\\d+)/status', async (req, res) => {
   // locked, so two orders at once can't both use the same credit.
   const stages = [];
   if (cur.status === 'quote' && APPROVED.includes(status)) stages.push('order');
-  if (PRODUCE.includes(status)) stages.push('produce');
+  const finishing = ['ready', 'completed'].includes(status) && cur.status !== status;
+  if (PRODUCE.includes(status) && !finishing) stages.push('produce');
   if (stages.includes('order')) await Controls.freshen(Number(req.params.id));
   try {
   await tx(async (db) => {
+    await OrderStatus.lock(db, Number(req.params.id));
     for (const stage of stages) await Controls.gate(db, Number(req.params.id), stage);
+    if (finishing) await OrderStatus.finishChecks(db, Number(req.params.id), userName(), { tickAll: req.body.tick_all === '1' });
     await db.query(`
       UPDATE orders SET status = $1::order_status,
              need_by = COALESCE($3::date, need_by),
@@ -939,6 +936,7 @@ router.post('/:id(\\d+)/status', async (req, res) => {
     if (status === 'cancelled' || status === 'quote') await require('../qbo-queue').cancelForOrder(db, Number(req.params.id), `Order ${status === 'quote' ? 'sent back to a quote' : 'cancelled'}`);
   });
   } catch (err) {
+    if (err instanceof OrderStatus.StatusError) return res.redirect(`${back}?status_error=${encodeURIComponent(`Not changed: ${err.message}`)}`);
     if (!(err instanceof Controls.ControlsError)) throw err;
     return res.redirect(`${back}?status_error=${encodeURIComponent(`Not changed: ${err.message} ${can('credit')
       ? 'You can approve an exception under Credit and margin.' : 'An Admin or Manager can approve an exception.'}`)}#controls`);
@@ -1469,7 +1467,7 @@ router.get('/:id(\\d+)', async (req, res) => {
         ${(DELETABLE.includes(o.status) || o.status === 'invoiced') && isAdmin() ? deleteButton(`/orders/${o.order_id}/delete`, `${docName.toLowerCase()} ${o.order_number}`) : ''}
         ${o.status !== 'invoiced' && nextStatuses.length ? html`
         <form method="post" action="/orders/${o.order_id}/status" class="inline"${o.status === 'quote' ? html`
-          data-order-check="${(o.customer_portal || o.from_portal) && !o.placed_in_portal ? `${o.customer_name} has not placed this order in their portal. ` : ''}Make this quote an order? The shop will buy metal and build it, and the invoice goes to QuickBooks. Only do this when the customer says to go ahead."
+          data-order-check="${(o.customer_portal || o.from_portal) && !o.placed_in_portal ? `${o.customer_name} has not placed this order in their portal. ` : ''}Make this quote an order? The shop will buy metal and build it. The invoice goes to QuickBooks when it's Ready. Only do this when the customer says to go ahead."
           onsubmit="return !['confirmed','in_production','ready','completed'].includes(this.status.value) || confirm(this.dataset.orderCheck)"` : ''}>
           <select name="status" required><option value="">Change to…</option>${nextStatuses.map((s) => html`<option value="${s}">${STATUS_LABEL[s]}</option>`)}</select>
           ${o.need_by || o.status !== 'quote' ? '' : html`<label class="inline-date" title="Needed to approve a quote">Need by
@@ -1479,6 +1477,9 @@ router.get('/:id(\\d+)', async (req, res) => {
               html`<option value="${v}">${l}</option>`)}</select></label>
             <script>(() => { const f = document.currentScript.closest('form'), r = f.querySelector('.lost-reason');
               const sync = () => { r.hidden = f.status.value !== 'cancelled'; }; f.status.addEventListener('change', sync); sync(); })();</script>` : ''}
+          ${o.status !== 'quote' ? html`<label class="check small tick-all" hidden><input type="checkbox" name="tick_all" value="1"> It's all made: tick any lines not ticked Done</label>
+            <script>(() => { const f = document.currentScript.closest('form'), r = f.querySelector('.tick-all');
+              const sync = () => { r.hidden = !['ready', 'completed'].includes(f.status.value); }; f.status.addEventListener('change', sync); sync(); })();</script>` : ''}
           <button class="btn">Change status</button>
         </form>` : ''}
       </div>
@@ -2226,22 +2227,27 @@ router.post('/:id(\\d+)/lines/:line(\\d+)/done', async (req, res) => {
   const back = `/orders/${orderId}`;
   const { rows: [o] } = await query('SELECT order_id, status FROM orders WHERE order_id = $1', [orderId]);
   if (!o) return res.status(404).send('Order not found');
-  if (!canTick(o)) return res.redirect(`${back}?status_error=${encodeURIComponent('Lines can be ticked done once the order is confirmed.')}`);
+  if (!canTick(o)) return res.redirect(`${back}?status_error=${encodeURIComponent('Lines can be ticked done once the quote is Ordered.')}`);
   if (req.body.done === '1' && (await ChangeOrders.heldLines(orderId)).has(Number(req.params.line))) {
     return res.redirect(`${back}?status_error=${encodeURIComponent('That line is on hold: a change to it is waiting for approval.')}#change-order`);
   }
   const name = userName();
+  try {
   await tx(async (db) => {
     if (req.body.done === '1') {
+      await OrderStatus.startWork(db, orderId);
       await db.query(`UPDATE order_items SET done_at = COALESCE(done_at, now()), done_by = COALESCE(done_by, $3), done_by_name = COALESCE(done_by_name, $4)
         WHERE order_item_id = $1 AND order_id = $2`, [Number(req.params.line), orderId, initials(name), name]);
-      await db.query(`UPDATE orders SET status = 'in_production' WHERE order_id = $1 AND status = 'confirmed'`, [orderId]);
     } else {
       await db.query('UPDATE order_items SET done_at = NULL, done_by = NULL, done_by_name = NULL WHERE order_item_id = $1 AND order_id = $2',
         [Number(req.params.line), orderId]);
     }
     await Reservations.sync(db, orderId, name, req.body.done === '1' ? 'Line ticked done' : 'Line un-ticked');
   });
+  } catch (err) {
+    if (err instanceof OrderStatus.StatusError) return res.redirect(`${back}?status_error=${encodeURIComponent(`Not ticked: ${err.message}`)}#controls`);
+    throw err;
+  }
   res.redirect(back);
 });
 
@@ -2277,7 +2283,7 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
   const problems = await WorkOrders.mismatch({ query }, line.order_item_id, coil.coil_id);
   let overrideId = null;
   if (problems.length) {
-    const { rows: [ok] } = await query('SELECT override_id FROM material_overrides WHERE order_item_id = $1 AND coil_id = $2', [line.order_item_id, coil.coil_id]);
+    const ok = await WorkOrders.validOverride({ query }, line.order_item_id, coil.coil_id, problems);
     if (ok) overrideId = ok.override_id;
     else if (!canApproveChange()) {
       return back(`Check the coil: ${problems.join(', and ')}. An Admin or Manager has to OK this coil for the line (with a reason) before it can be used.`);
@@ -2323,7 +2329,7 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, (SELECT code FROM scrap_reasons WHERE code = $9), $10)`,
       [coil.coil_id, line.order_item_id, pieces, len, Math.round(used * 10) / 10, scrap,
         (b.operator || '').trim() || null, wo ? wo.work_order_id : null, scrapReason, overrideId]);
-      await db.query(`UPDATE orders SET status = 'in_production' WHERE order_id = $1 AND status = 'confirmed'`, [orderId]);
+      await OrderStatus.startWork(db, orderId);
       if (wo) {
         await db.query(`UPDATE work_orders SET status = CASE WHEN status = 'planned' THEN 'in_progress' ELSE status END,
           actual_start = COALESCE(actual_start, now()), operator = COALESCE(operator, $2) WHERE work_order_id = $1`, [wo.work_order_id, who]);
@@ -2334,7 +2340,7 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
     });
     res.redirect(woBack ? `${woBack}#runs` : `/orders/${orderId}#production`);
   } catch (err) {
-    if (err instanceof Promised) return back(err.message);
+    if (err instanceof Promised || err instanceof OrderStatus.StatusError) return back(err.message);
     const msg = runError(err);
     if (!msg) throw err;
     back(msg);

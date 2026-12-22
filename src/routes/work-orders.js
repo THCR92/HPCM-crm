@@ -275,7 +275,7 @@ const act = (fn) => async (req, res) => {
     const to = await tx((db) => fn(db, id, req.body || {}, req));
     res.redirect(`/work-orders/${typeof to === 'number' ? to : id}`);
   } catch (err) {
-    if (!(err instanceof WorkOrderError) && err.code !== 'P0001') throw err;
+    if (!(err instanceof WorkOrderError) && !(err instanceof require('../order-status').StatusError) && err.code !== 'P0001') throw err;
     res.redirect(`/work-orders/${id}?error=${encodeURIComponent(err.message)}`);
   }
 };

@@ -158,9 +158,10 @@ async function start(db, id, who) {
   if (w.status !== 'planned') throw new WorkOrderError(`It's ${STATUS_LABEL[w.status].toLowerCase()}, not planned.`);
   const missing = await missingSpecs(db, id);
   if (missing.length) throw new WorkOrderError(`Line ${missing.map((m) => m.line_no).join(', ')} needs its drawing (and size) before this can start.`);
+  // Credit hold and deposit, the same as the order page (src/order-status.js).
+  await require('./order-status').startWork(db, w.order_id);
   await db.query(`UPDATE work_orders SET status = 'in_progress', actual_start = COALESCE(actual_start, now()),
     operator = COALESCE(operator, $2) WHERE work_order_id = $1`, [id, who]);
-  await db.query("UPDATE orders SET status = 'in_production' WHERE order_id = $1 AND status = 'confirmed'", [w.order_id]);
   await event(db, id, 'started', null, who);
 }
 
@@ -245,6 +246,8 @@ async function reject(db, id, lineId, { qty, reason, note, who }) {
 async function pick(db, id, lineId, qty, who) {
   const n = Number(qty);
   if (!(n >= 0)) throw new WorkOrderError('Enter the quantity picked.');
+  const w = await load(db, id, true);
+  if (n > 0) await require('./order-status').startWork(db, w.order_id);
   const { rows: [l] } = await db.query(`UPDATE work_order_lines wl SET picked_qty = $3 FROM order_items oi
     WHERE wl.work_order_line_id = $1 AND wl.work_order_id = $2 AND oi.order_item_id = wl.order_item_id RETURNING oi.line_no`, [lineId, id, n]);
   if (!l) throw new WorkOrderError('That line is not on this work order.');
@@ -282,10 +285,20 @@ async function mismatch(db, orderItemId, coilId) {
   return out;
 }
 
+// A coil OK that still counts: same line, coil and revision, and the same things don't match.
+async function validOverride(db, orderItemId, coilId, problems) {
+  const { rows: [ok] } = await db.query(`SELECT m.override_id FROM material_overrides m
+      JOIN order_items oi USING (order_item_id) JOIN orders o USING (order_id)
+    WHERE m.order_item_id = $1 AND m.coil_id = $2 AND m.mismatch = $3 AND m.order_rev IS NOT DISTINCT FROM o.current_rev`,
+  [orderItemId, coilId, problems.join('; ')]);
+  return ok || null;
+}
+
 async function override(db, { orderItemId, coilId, workOrderId, problems, reason, who }) {
-  const { rows: [o] } = await db.query(`INSERT INTO material_overrides (order_item_id, coil_id, work_order_id, mismatch, reason, approved_by)
-    VALUES ($1, $2, $3, $4, $5, $6)
-    ON CONFLICT (order_item_id, coil_id) DO UPDATE SET reason = EXCLUDED.reason, approved_by = EXCLUDED.approved_by, approved_at = now(), mismatch = EXCLUDED.mismatch
+  const { rows: [o] } = await db.query(`INSERT INTO material_overrides (order_item_id, coil_id, work_order_id, mismatch, reason, approved_by, order_rev)
+    VALUES ($1, $2, $3, $4, $5, $6, (SELECT o.current_rev FROM order_items oi JOIN orders o USING (order_id) WHERE oi.order_item_id = $1))
+    ON CONFLICT (order_item_id, coil_id) DO UPDATE SET reason = EXCLUDED.reason, approved_by = EXCLUDED.approved_by, approved_at = now(),
+      mismatch = EXCLUDED.mismatch, order_rev = EXCLUDED.order_rev
     RETURNING *`, [orderItemId, coilId, workOrderId || null, problems.join('; '), reason, who]);
   if (workOrderId) {
     const { rows: [c] } = await db.query('SELECT coil_tag FROM coils WHERE coil_id = $1', [coilId]);
@@ -313,6 +326,6 @@ async function backfillAll() {
 }
 
 module.exports = {
-  OPEN, STARTED, STATUS_LABEL, WorkOrderError, woNo, sync, lines, missingSpecs, load, start, hold, release, finish, qc, cancel,
+  OPEN, STARTED, STATUS_LABEL, validOverride, WorkOrderError, woNo, sync, lines, missingSpecs, load, start, hold, release, finish, qc, cancel,
   moveLine, reject, pick, mismatch, override, forLine, backfillAll, event,
 };

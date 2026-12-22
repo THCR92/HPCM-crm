@@ -301,6 +301,17 @@ async function approve(orderId, coId, who) {
     throw new UserError(`The order changed since this was written (it's Rev ${o.current_rev} now). Withdraw it and make the change again.`);
   }
   const finish = async (db) => {
+    // More money owed: credit and margin again at the new total (integrity review, Tyler 2026-12-22).
+    const { rows: [t] } = await db.query('SELECT grand_total FROM v_order_totals WHERE order_id = $1', [orderId]);
+    if (Number(t.grand_total) > Number(co.total_before) + 0.004) {
+      const OrderStatus = require('./order-status');
+      try {
+        await OrderStatus.changeChecks(db, orderId);
+      } catch (err) {
+        if (!(err instanceof OrderStatus.StatusError)) throw err;
+        throw new UserError(`Not approved: ${err.message} An Admin or Manager can approve an exception for CO-${co.co_no} under Credit and margin.`);
+      }
+    }
     await db.query('UPDATE order_attachments SET pending = false WHERE change_order_id = $1 AND pending', [coId]);
     await db.query('UPDATE order_attachments SET retired_at = now(), retired_by = $2 WHERE retire_change_order_id = $1 AND retired_at IS NULL', [coId, who]);
     const rev = await Revisions.createRevision(db, orderId, {

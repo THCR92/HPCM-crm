@@ -447,10 +447,26 @@ router.post('/orders/:id(\\d+)/pack/complete', need('production'), async (req, r
   // Checked and packed: ready to leave. Scanning the whole-order label at
   // pickup or delivery completes it.
   const checkers = [...new Set(bundles.map((b) => b.packed_by).filter(Boolean))].join(', ');
-  await query(`UPDATE orders SET status = 'ready', ready_at = COALESCE(ready_at, now()),
-      inspected_by = COALESCE(inspected_by, $3), updated_by = $2
-    WHERE order_id = $1`, [orderId, userName(), checkers]);
+  // The same checks as Ready on the order page, and the QuickBooks invoice saved with it
+  // (integrity review, Tyler 2026-12-22).
+  const OrderStatus = require('../order-status');
+  try {
+    await tx(async (db) => {
+      if (o.status !== 'ready') await OrderStatus.finishChecks(db, orderId, userName(), { tickAll: true });
+      await db.query(`UPDATE orders SET status = 'ready', ready_at = COALESCE(ready_at, now()),
+          inspected_by = COALESCE(inspected_by, $3), updated_by = $2
+        WHERE order_id = $1`, [orderId, userName(), checkers]);
+      if (o.status !== 'ready') {
+        await require('../reservations').sync(db, orderId, userName(), null);
+        await require('../qbo').invoiceNeeded(db, orderId, { reason: 'Packed and checked (Ready)', by: userName() });
+      }
+    });
+  } catch (err) {
+    if (!(err instanceof OrderStatus.StatusError)) throw err;
+    return res.redirect(`/orders/${orderId}/pack?err=${encodeURIComponent(err.message)}`);
+  }
   if (o.status !== 'ready') require('../notices').orderReady(orderId);
+  require('../qbo-queue').kick();
   res.redirect(`/orders/${orderId}/pack`);
 });
 
@@ -499,6 +515,7 @@ router.get('/orders/:id(\\d+)/handoff', async (req, res) => {
         <label>Received by<input name="received_by" placeholder="Name of the person who took it" autofocus></label>
         <label class="span2">Note<input name="note" placeholder="Truck, trailer, anything missing…"></label>
         ${unchecked ? html`<label class="check span2"><input type="checkbox" name="skip_check" value="1"> Send it without every bundle checked</label>` : ''}
+        ${o.status !== 'ready' ? html`<label class="check span2"><input type="checkbox" name="tick_all" value="1"> It's all made: tick any lines not ticked Done</label>` : ''}
         <div class="span2 actions"><button class="btn primary big-btn">${method === 'delivery' ? 'Mark delivered' : 'Mark picked up'}</button></div>
       </form>` : html`<p class="muted">This order is ${o.status}.</p>`}
     </div>`,
@@ -529,18 +546,21 @@ router.post('/orders/:id(\\d+)/handoff', async (req, res) => {
   const Controls = require('../controls');
   try {
   await tx(async (db) => {
-    // Not out the door on credit hold or without the deposit (Tyler 2026-12-22).
-    await Controls.gate(db, orderId, 'produce');
+    // Not out the door on credit hold, without the deposit, with a change waiting or work
+    // orders not finished: the same checks as the order page (src/order-status.js).
+    await require('../order-status').finishChecks(db, orderId, userName(), { tickAll: req.body.tick_all === '1' });
     await db.query(`UPDATE orders SET status = 'completed', completed_at = COALESCE(completed_at, now()),
         completed_by = COALESCE(completed_by, $2), handed_off_at = now(), handed_off_by = $2, handoff_method = $3,
         received_by = $4, handoff_note = $5, updated_by = $2,
         delivered_on = (now() AT TIME ZONE 'America/Denver')::date
       WHERE order_id = $1`, [orderId, userName(), method, clean(req.body.received_by), clean(req.body.note)]);
     await syncOrderSupplies(db, orderId, userName());
+    await require('../reservations').sync(db, orderId, userName(), null);
     // Saved with the handoff, so the invoice update can't be lost (Tyler 2026-12-22).
     await qbo.invoiceNeeded(db, orderId, { reason: 'Picked up or delivered', by: userName() });
   });
   } catch (err) {
+    if (err instanceof require('../order-status').StatusError) return back(err.message);
     if (err instanceof Controls.ControlsError) return back(`${err.message} An Admin or Manager can approve an exception on the order page.`);
     throw err;
   }

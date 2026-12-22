@@ -137,10 +137,10 @@ test('status changes: approving needs a due date and sets the order date; comple
   const setStatus = (body) => fetch(`${base}/orders/${o.order_id}/status`, {
     method: 'POST', body: new URLSearchParams(body), redirect: 'manual',
   });
-  let res = await setStatus({ status: 'completed' });
+  let res = await setStatus({ status: 'completed', tick_all: '1' });
   assert.match(res.headers.get('location'), /status_error=.*Need-by/);
   assert.strictEqual((await query('SELECT status FROM orders WHERE order_id = $1', [o.order_id])).rows[0].status, 'quote');
-  res = await setStatus({ status: 'completed', need_by: '2030-01-15' });
+  res = await setStatus({ status: 'completed', tick_all: '1', need_by: '2030-01-15' });
   assert.strictEqual(res.status, 302);
   const { rows: [after] } = await query(`SELECT status, completed_at, need_by, ordered_on = current_date AS today
     FROM orders WHERE order_id = $1`, [o.order_id]);
@@ -1096,7 +1096,7 @@ test('supplies: receive, count, open orders, completed orders take them out and 
     { product_id: boot, pieces: 3, unit_price: 20 },
     { product_id: screw, color_id: col.color_id, pieces: 2, unit_price: 40 }] }] });
   const id = Number((await res.json()).redirect.split('/').pop());
-  const setStatus = (status) => form(`/orders/${id}/status`, { status });
+  const setStatus = (status) => form(`/orders/${id}/status`, { status, tick_all: '1' });
 
   await setStatus('confirmed');
   let page = await (await fetch(`${base}/supplies`)).text();
@@ -1192,7 +1192,7 @@ test('supply costs: receipts blend into an average cost; orders carry that cost 
   const id = Number((await res.json()).redirect.split('/').pop());
   await form(`/orders/${id}/status`, { status: 'confirmed' });
   await addPhotos(id);
-  await form(`/orders/${id}/status`, { status: 'completed' });
+  await form(`/orders/${id}/status`, { status: 'completed', tick_all: '1' });
   const { rows: [t] } = await query("SELECT qty_delta, unit_cost FROM supply_transactions WHERE order_id = $1", [id]);
   assert.deepStrictEqual([t.qty_delta, t.unit_cost], [-4, 3]);
 
@@ -1255,7 +1255,7 @@ test('barcodes: labels print, scans open the right page, pack and check catches 
   res = await fetch(`${base}/scan?code=${a.number}`, { redirect: 'manual' });
   assert.strictEqual(res.headers.get('location'), `/orders/${a.id}/handoff`);
   assert.match(await (await fetch(`${base}/orders/${a.id}/handoff`)).text(), /Mark picked up/);
-  await form(`/orders/${a.id}/handoff`, { method: 'pickup', received_by: 'Joe Smith', note: 'Flatbed' });
+  await form(`/orders/${a.id}/handoff`, { tick_all: '1', method: 'pickup', received_by: 'Joe Smith', note: 'Flatbed' });
   const { rows: [gone] } = await query(`SELECT status, handoff_method, received_by, handed_off_at, delivered_on
     FROM orders WHERE order_id = $1`, [a.id]);
   assert.strictEqual(gone.status, 'completed');
@@ -1323,7 +1323,7 @@ test('handoff: unchecked bundles block pickup unless skipped; delivery is record
   assert.match(await form(`/orders/${id}/handoff`, { method: 'delivery' }), /length check photo.*line 1/);
   await addPhotos(id);
   assert.match(await form(`/orders/${id}/handoff`, { method: 'delivery' }), /haven't been checked/);
-  assert.strictEqual(await form(`/orders/${id}/handoff`, { method: 'delivery', skip_check: '1', received_by: 'Site foreman' }), `/orders/${id}`);
+  assert.strictEqual(await form(`/orders/${id}/handoff`, { tick_all: '1', method: 'delivery', skip_check: '1', received_by: 'Site foreman' }), `/orders/${id}`);
   const { rows: [o] } = await query('SELECT status, handoff_method, received_by FROM orders WHERE order_id = $1', [id]);
   assert.deepStrictEqual(o, { status: 'completed', handoff_method: 'delivery', received_by: 'Site foreman' });
   assert.strictEqual((await fetch(`${base}/orders/${id}/handoff`, { headers: { cookie: await signIn('production') } })).status, 200);
@@ -1536,7 +1536,7 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     await query("UPDATE orders SET need_by = '2030-01-01' WHERE order_id = $1", [eq.order_id]);
     await form(`/orders/${eq.order_id}/status`, { status: 'confirmed' });
     await addPhotos(eq.order_id);
-    await form(`/orders/${eq.order_id}/status`, { status: 'completed' });
+    await form(`/orders/${eq.order_id}/status`, { status: 'completed', tick_all: '1' });
     await qbo.idle();
     const estInv = qb.invoices.get((await query('SELECT qbo_invoice_id FROM orders WHERE order_id = $1', [eq.order_id])).rows[0].qbo_invoice_id);
     assert.deepStrictEqual(estInv.LinkedTxn, [{ TxnId: E(1), TxnType: 'Estimate' }]);
@@ -1554,12 +1554,12 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     assert.strictEqual((await query('SELECT qbo_invoice_id FROM orders WHERE order_id = $1', [id])).rows[0].qbo_invoice_id, null);
     assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /goes to QuickBooks when this order is Ready/);
     await addPhotos(id);
-    await form(`/orders/${id}/status`, { status: 'ready' });
+    await form(`/orders/${id}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     const { rows: [early] } = await query('SELECT status, qbo_invoice_id FROM orders WHERE order_id = $1', [id]);
     assert.ok(early.qbo_invoice_id, 'invoiced when ready');
     assert.strictEqual(early.status, 'ready', 'a ready order stays in the shop steps');
-    await form(`/orders/${id}/status`, { status: 'completed' });
+    await form(`/orders/${id}/status`, { status: 'completed', tick_all: '1' });
     await qbo.idle();
     const { rows: [o] } = await query(`SELECT o.status, o.qbo_invoice_id, o.qbo_doc_number, o.order_number, o.qbo_sync_status, t.tax_amount
       FROM orders o JOIN v_order_totals t USING (order_id) WHERE o.order_id = $1`, [id]);
@@ -1727,7 +1727,7 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     // At Ready the full invoice takes the deposit off.
     await form(`/orders/${dep}/status`, { status: 'confirmed' });
     await addPhotos(dep);
-    await form(`/orders/${dep}/status`, { status: 'ready' });
+    await form(`/orders/${dep}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     const full = qb.invoices.get((await query('SELECT qbo_invoice_id FROM orders WHERE order_id = $1', [dep])).rows[0].qbo_invoice_id);
     const less = full.Line.at(-1);
@@ -1850,7 +1850,7 @@ test('QuickBooks invoice queue: saved jobs, one worker per order, lost answers, 
 
     // Marking Ready saves the invoice job with the status change; the job sends it once.
     const a = await newOrder();
-    await form(`/orders/${a}/status`, { status: 'ready' });
+    await form(`/orders/${a}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     let [ja] = await jobs(a);
     assert.deepStrictEqual([ja.kind, ja.reason, ja.status, ja.attempts], ['invoice', 'Marked Ready', 'done', 1]);
@@ -1867,7 +1867,7 @@ test('QuickBooks invoice queue: saved jobs, one worker per order, lost answers, 
     const b = await newOrder();
     qb.loseNext = true;
     qb.hideLookup = true;
-    await form(`/orders/${b}/status`, { status: 'ready' });
+    await form(`/orders/${b}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     let [jb] = await jobs(b);
     assert.deepStrictEqual([jb.status, jb.attempts], ['pending', 1]);
@@ -1885,7 +1885,7 @@ test('QuickBooks invoice queue: saved jobs, one worker per order, lost answers, 
     // QuickBooks down: tried again later, with the order still waiting.
     const c = await newOrder();
     qb.down = 1;
-    await form(`/orders/${c}/status`, { status: 'ready' });
+    await form(`/orders/${c}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     assert.strictEqual((await jobs(c))[0].status, 'pending');
     assert.ok(new Date((await jobs(c))[0].run_after) > new Date(), 'waits before trying again');
@@ -1923,7 +1923,7 @@ test('QuickBooks invoice queue: saved jobs, one worker per order, lost answers, 
     const f = await newOrder();
     qb.badGrant = true;
     await query("UPDATE qbo_connection SET access_expires_at = now() - interval '1 hour'");
-    await form(`/orders/${f}/status`, { status: 'ready' });
+    await form(`/orders/${f}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     let [jf] = await jobs(f);
     assert.deepStrictEqual([jf.status, jf.attempts, jf.waiting], ['pending', 0, 'QuickBooks needs to be connected']);
@@ -2341,7 +2341,7 @@ test('customer portal: invite, set password, see only their quotes, approve; sta
   sent.length = 0;
   await query("UPDATE orders SET status = 'in_production', need_by = '2099-01-15' WHERE order_id = $1", [id]);
   await addPhotos(id);
-  await form(`/orders/${id}/status`, { status: 'ready' });
+  await form(`/orders/${id}/status`, { status: 'ready', tick_all: '1' });
   await new Promise((r) => setTimeout(r, 200));
   assert.ok(sent.some((m) => [].concat(m.to).includes(email) && /ready for pickup/.test(m.subject)));
   mail.io.forceConfigured = false;
@@ -2491,7 +2491,7 @@ test('length check photos can be turned off: an order completes without them', a
       { product_id: await productId('PNL-SL-26'), pieces: 2, length_in: 120, width_in: 18, unit_price: 3.65, rib: 'flat' }] }] });
     const id = Number((await res.json()).redirect.split('/').pop());
     await form(`/orders/${id}/status`, { status: 'confirmed' });
-    await form(`/orders/${id}/status`, { status: 'completed' });
+    await form(`/orders/${id}/status`, { status: 'completed', tick_all: '1' });
     assert.strictEqual((await query('SELECT status FROM orders WHERE order_id = $1', [id])).rows[0].status, 'completed');
     assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /Optional for now/);
   } finally {
@@ -2507,7 +2507,7 @@ test('length check photos: every line needs one before Ready; the customer sees 
   const id = Number((await res.json()).redirect.split('/').pop());
   const lines = (await query('SELECT order_item_id FROM order_items WHERE order_id = $1 ORDER BY line_no', [id])).rows.map((r) => r.order_item_id);
   const status = (s) => fetch(`${base}/orders/${id}/status`, { method: 'POST', redirect: 'manual',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ status: s }).toString() })
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ status: s, tick_all: '1' }).toString() })
     .then((r) => decodeURIComponent(r.headers.get('location')));
   const prod = await signIn('production');
   const photo = (line, cookie = prod) => fetch(`${base}/orders/${id}/photos?line=${line}`, { method: 'POST',
@@ -4001,5 +4001,109 @@ test('suggested credit limits: QuickBooks history, jobs count as the parent, the
     await qbo.idle();
     qbo.io.fetch = realFetch;
     for (const k of ['QBO_CLIENT_ID', 'QBO_CLIENT_SECRET']) delete process.env[k];
+  }
+});
+
+test('one set of rules: Done ticks, work orders, pack and hand-off check credit, deposit, change orders and work orders; change orders re-check credit; coil OKs follow the revision', async () => {
+  const OrderStatus = require('../src/order-status');
+  const WorkOrders = require('../src/work-orders');
+  const qbo = require('../src/qbo');
+  const where = (res) => decodeURIComponent(res.headers.get('location') || '');
+  const form = (path, body) => fetch(base + path, { method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString() }).then(where);
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Rules ' || gen_random_uuid()) RETURNING customer_id");
+  const cust = c.customer_id;
+  const pbr = await productId('PNL-PBR-26');
+  const body = (items) => ({ customer_id: cust, job_name: 'Shop', need_by: '2030-06-10', accessories_checked: true, closures: 'none', auto_screws: false,
+    sections: [{ area: 'wall', items }] });
+  const make = async (price = 5) => {
+    const out = await (await post('/orders', body([{ product_id: pbr, pieces: 4, length_in: 150, unit_price: price }]))).json();
+    assert.match(await form(`/orders/${out.order_id}/status`, { status: 'confirmed' }), /^\/orders\/\d+$/);
+    return out.order_id;
+  };
+  const st = async (id) => (await query('SELECT status FROM orders WHERE order_id = $1', [id])).rows[0].status;
+  const line = async (id) => (await query('SELECT order_item_id FROM order_items WHERE order_id = $1 ORDER BY line_no LIMIT 1', [id])).rows[0].order_item_id;
+  const wo = async (id) => (await query('SELECT work_order_id, status FROM work_orders WHERE order_id = $1 ORDER BY seq LIMIT 1', [id])).rows[0];
+  const realInvoiceNeeded = qbo.invoiceNeeded;
+  const invoiced = [];
+  qbo.invoiceNeeded = async (db, orderId, why) => { invoiced.push([orderId, why.reason]); };
+  try {
+    const a = await make();
+    const b = await make();
+    // 1. On credit hold: a Done tick and starting a work order are refused, and the order stays Ordered.
+    await query("UPDATE customers SET credit_hold = true, credit_hold_reason = 'Past due' WHERE customer_id = $1", [cust]);
+    assert.match(await form(`/orders/${a}/lines/${await line(a)}/done`, { done: '1' }), /Not ticked: .*credit hold \(Past due\)/);
+    assert.match(await form(`/work-orders/${(await wo(b)).work_order_id}/start`, {}), /credit hold/);
+    assert.deepStrictEqual([await st(a), await st(b), (await wo(b)).status], ['confirmed', 'confirmed', 'planned']);
+    // With an exception, it goes ahead.
+    assert.match(await form(`/orders/${a}/exceptions`, { kind: 'credit_hold', reason: 'Paid by check' }), /Exception approved/);
+    assert.match(await form(`/orders/${a}/lines/${await line(a)}/done`, { done: '1' }), /^\/orders\/\d+$/);
+    assert.strictEqual(await st(a), 'in_production');
+    await query('UPDATE customers SET credit_hold = false WHERE customer_id = $1', [cust]);
+
+    // 2. Deposit not paid: no work starts.
+    await query('UPDATE orders SET deposit_required_pct = 50 WHERE order_id = $1', [b]);
+    assert.match(await form(`/orders/${b}/lines/${await line(b)}/done`, { done: '1' }), /deposit/);
+    assert.match(await form(`/work-orders/${(await wo(b)).work_order_id}/start`, {}), /deposit/);
+    await query('UPDATE orders SET deposit_required_pct = NULL WHERE order_id = $1', [b]);
+
+    // 5. A planned work order with lines not ticked Done blocks Ready; "It's all made" ticks them,
+    // closes the work order and Ready goes through, with the QuickBooks invoice saved with it.
+    await addPhotos(b);
+    assert.match(await form(`/orders/${b}/status`, { status: 'ready' }), /W1 hasn't been made yet: tick line 1 Done/);
+    assert.strictEqual(await st(b), 'confirmed');
+    assert.match(await form(`/orders/${b}/status`, { status: 'ready', tick_all: '1' }), /^\/orders\/\d+$/);
+    assert.deepStrictEqual([await st(b), (await wo(b)).status], ['ready', 'done']);
+    assert.deepStrictEqual(invoiced.filter((x) => x[0] === b), [[b, 'Marked Ready']]);
+
+    // 3 and 4. Pack & check: refused while a change waits; otherwise Ready with the invoice saved.
+    const d = await make();
+    await query(`INSERT INTO change_orders (order_id, co_no, kind, status, reason, requested_by, total_before, total_after)
+      VALUES ($1, 1, 'change', 'open', 'Test', 'Test', 0, 0)`, [d]);
+    await addPhotos(d);
+    await assert.rejects(require('../src/db').tx((db) => OrderStatus.finishChecks(db, d, 'Test')), /CO-1 is waiting/);
+    assert.match(await form(`/orders/${d}/handoff`, { method: 'pickup', skip_check: '1', tick_all: '1' }), /CO-1 is waiting/);
+    await query("UPDATE change_orders SET status = 'withdrawn' WHERE order_id = $1", [d]);
+    // A started work order that hasn't passed QC blocks hand-off too.
+    await query("UPDATE work_orders SET status = 'in_progress' WHERE order_id = $1", [d]);
+    assert.match(await form(`/orders/${d}/handoff`, { method: 'pickup', skip_check: '1', tick_all: '1' }), /has to pass QC first/);
+    await query("UPDATE work_orders SET status = 'planned' WHERE order_id = $1", [d]);
+    assert.match(await form(`/orders/${d}/handoff`, { method: 'pickup', skip_check: '1', tick_all: '1' }), /^\/orders\/\d+$/);
+    assert.strictEqual(await st(d), 'completed');
+    assert.ok(invoiced.some((x) => x[0] === d && /Picked up/.test(x[1])));
+
+    // 6. A change order that takes them over their limit needs a credit exception.
+    const e = await make(5);
+    await query("UPDATE customers SET credit_limit = 5000, qbo_balance = 0, qbo_balance_at = now() WHERE customer_id = $1", [cust]);
+    await query("UPDATE orders SET status = 'completed', completed_at = now(), ready_at = COALESCE(ready_at, now()) WHERE customer_id = $1 AND order_id <> $2", [cust, e]);
+    await query("UPDATE orders SET qbo_invoice_id = 'X-' || order_id, qbo_invoiced_at = now() - interval '1 day' WHERE customer_id = $1 AND order_id <> $2", [cust, e]);
+    let co = await changeOrder(e, body([{ product_id: pbr, pieces: 4, length_in: 150, unit_price: 500 }]), 'Bigger job');
+    assert.ok(co.change_order_id, co.error);
+    assert.strictEqual(co.approved, false);
+    assert.match(co.where, /Not approved: .*more than their available credit.*exception for CO-1/);
+    assert.match(await form(`/orders/${e}/exceptions`, { kind: 'credit_limit', reason: 'Big deposit coming', change_order_id: co.change_order_id }), /for the change order/);
+    const res = await fetch(`${base}/orders/${e}/change-orders/${co.change_order_id}/approve`, { method: 'POST', redirect: 'manual' });
+    assert.match(where(res), /Change approved/);
+    await query("UPDATE orders SET qbo_invoice_id = NULL WHERE customer_id = $1", [cust]);
+
+    // 7. A coil OK counts only for the revision and mismatch it was given for.
+    const item = await line(e);
+    const { rows: [coil] } = await query(`INSERT INTO coils (coil_tag, gauge_id, color_id, width_in, initial_lf, current_lf)
+      VALUES ('RULES-' || gen_random_uuid(), (SELECT min(gauge_id) FROM gauges), (SELECT min(color_id) FROM colors), 48, 100, 100) RETURNING coil_id`);
+    await require('../src/db').tx((db) => WorkOrders.override(db, { orderItemId: item, coilId: coil.coil_id, problems: ['wrong color'], reason: 'Customer OK', who: 'Test' }));
+    assert.ok(await WorkOrders.validOverride({ query }, item, coil.coil_id, ['wrong color']));
+    assert.strictEqual(await WorkOrders.validOverride({ query }, item, coil.coil_id, ['wrong gauge']), null, 'a different mismatch asks again');
+    await query('UPDATE orders SET current_rev = current_rev + 1 WHERE order_id = $1', [e]);
+    assert.strictEqual(await WorkOrders.validOverride({ query }, item, coil.coil_id, ['wrong color']), null, 'a new revision asks again');
+    await query('DELETE FROM material_overrides WHERE order_item_id = $1', [item]);
+    await query('UPDATE orders SET current_rev = current_rev - 1 WHERE order_id = $1', [e]);
+
+    // 10. The wording says the invoice goes when it's Ready.
+    const page = await (await fetch(`${base}/orders/${(await (await post('/orders', body([{ product_id: pbr, pieces: 1, length_in: 120, unit_price: 5 }]))).json()).order_id}`)).text();
+    assert.match(page, /The invoice goes to QuickBooks when it.s Ready/);
+    assert.doesNotMatch(page, /and the invoice goes to QuickBooks\. Only/);
+  } finally {
+    qbo.invoiceNeeded = realInvoiceNeeded;
+    await query('UPDATE customers SET credit_limit = NULL, credit_hold = false WHERE customer_id = $1', [cust]);
   }
 });

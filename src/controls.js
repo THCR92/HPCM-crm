@@ -238,7 +238,7 @@ async function snapshot(db, orderId) {
 }
 
 // An Admin or Manager lets one check through, with why, at the order's current total.
-async function approveException(db, orderId, kind, reason, by) {
+async function approveException(db, orderId, kind, reason, by, { atTotal = null } = {}) {
   if (!KIND_LABEL[kind]) throw new Error('Unknown exception');
   const why = String(reason || '').trim();
   if (!why) throw new ControlsError([{ kind, message: 'Give a reason for the exception.' }]);
@@ -252,7 +252,7 @@ async function approveException(db, orderId, kind, reason, by) {
     ...(d ? { deposit_required: d.required, deposit_paid: d.paid } : {}),
   };
   await db.query(`INSERT INTO order_exceptions (order_id, kind, reason, approved_by, order_total, details)
-    VALUES ($1, $2, $3, $4, $5, $6)`, [orderId, kind, why.slice(0, 1000), by, o.grand_total, details]);
+    VALUES ($1, $2, $3, $4, $5, $6)`, [orderId, kind, why.slice(0, 1000), by, atTotal ?? o.grand_total, atTotal === null ? details : { ...details, change_order_total: atTotal }]);
 }
 
 // Before a check: read the balance again from QuickBooks when it's old (best effort).

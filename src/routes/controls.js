@@ -42,6 +42,7 @@ async function orderSection(o) {
     FROM order_exceptions e JOIN v_order_totals t USING (order_id) WHERE e.order_id = $1 ORDER BY e.exception_id`, [o.order_id]);
   const custDep = dep ? null : (await query('SELECT deposit_required_pct FROM customers WHERE customer_id = $1', [o.customer_id])).rows[0];
   const blocking = found.filter((p) => !ok.has(p.kind));
+  const { rows: [openCo] } = await query("SELECT change_order_id, co_no, total_before, total_after FROM change_orders WHERE order_id = $1 AND status = 'open' LIMIT 1", [o.order_id]);
   const showCosts = est && (est.lines.length > 0);
   const sug = await Suggest.settings();
   const lien = ['delivery', 'run_on_site'].includes(o.fulfillment) && (o.job_address_id || o.job_address_text)
@@ -82,9 +83,18 @@ async function orderSection(o) {
     </details>` : ''}
     ${exceptions.length ? html`<h3>Exceptions</h3><ul class="small">${exceptions.map((e) => html`<li>
       <strong>${Controls.KIND_LABEL[e.kind]}</strong> approved by ${e.approved_by}, ${when(e.approved_at)}: “${e.reason}”
-      <span class="muted">at ${money(e.order_total)}${e.revoked_at ? `, taken back by ${e.revoked_by}` : !e.current ? ', the total has changed since, so it no longer counts' : ''}</span>
+      <span class="muted">at ${money(e.order_total)}${e.revoked_at ? `, taken back by ${e.revoked_by}` : e.details && e.details.change_order_total !== undefined && !e.current ? ', for the waiting change order' : !e.current ? ', the total has changed since, so it no longer counts' : ''}</span>
       ${!e.revoked_at && e.current && can('credit') ? html`<form method="post" action="/orders/${o.order_id}/exceptions/${e.exception_id}/revoke" class="inline">
         <button class="btn small link">Take back</button></form>` : ''}</li>`)}</ul>` : ''}
+    ${openCo && Number(openCo.total_after) > Number(openCo.total_before) && can('credit') ? html`
+    <form method="post" action="/orders/${o.order_id}/exceptions" class="stack">
+      <p><strong>Approve an exception for change order CO-${openCo.co_no}</strong> <span class="muted small">(at its new total, ${money(openCo.total_after)}).
+        Only needed if approving the change says it's over the credit limit, on hold or under the margin.</span></p>
+      ${['credit_limit', 'credit_hold', 'margin'].map((k) => html`<label class="check"><input type="checkbox" name="kind" value="${k}"> ${Controls.KIND_LABEL[k]}</label>`)}
+      <input type="hidden" name="change_order_id" value="${openCo.change_order_id}">
+      <label>Why<textarea name="reason" rows="2" required maxlength="1000"></textarea></label>
+      <button class="btn">Approve exception for CO-${openCo.co_no}</button>
+    </form>` : ''}
     ${blocking.length && can('credit') ? html`
     <form method="post" action="/orders/${o.order_id}/exceptions" class="stack">
       <p><strong>Approve an exception</strong> <span class="muted small">(it counts for this order at today's total; a change needs a new one)</span></p>
@@ -101,8 +111,15 @@ router.post('/orders/:id(\\d+)/exceptions', need('credit'), async (req, res) => 
   const back = (msg, err) => res.redirect(`/orders/${id}?${err ? 'status_error' : 'note'}=${encodeURIComponent(msg)}#controls`);
   if (!kinds.length) return back('Tick what to approve.', true);
   if (!String(req.body.reason || '').trim()) return back('Give a reason for the exception.', true);
-  await tx(async (db) => { for (const k of kinds) await Controls.approveException(db, id, k, req.body.reason, userName()); });
-  back('Exception approved. You can change the status now.');
+  // For a waiting change order: at the total it will have once approved.
+  let atTotal = null;
+  if (req.body.change_order_id) {
+    const { rows: [co] } = await query("SELECT total_after FROM change_orders WHERE change_order_id = $1 AND order_id = $2 AND status = 'open'", [req.body.change_order_id, id]);
+    if (!co) return back('That change order is no longer waiting.', true);
+    atTotal = Number(co.total_after);
+  }
+  await tx(async (db) => { for (const k of kinds) await Controls.approveException(db, id, k, req.body.reason, userName(), { atTotal }); });
+  back(atTotal === null ? 'Exception approved. You can change the status now.' : 'Exception approved for the change order. You can approve the change now.');
 });
 
 router.post('/orders/:id(\\d+)/exceptions/:eid(\\d+)/revoke', need('credit'), async (req, res) => {
