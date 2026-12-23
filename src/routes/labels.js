@@ -156,8 +156,9 @@ function split(pieces, size) {
 }
 
 // Every packable line gets bundles the first time labels or the pack page are opened.
-async function ensureBundles(orderId) {
-  await tx(async (db) => {
+async function ensureBundles(orderId, inTx = null) {
+  const run = inTx ? (fn) => fn(inTx) : tx;
+  await run(async (db) => {
     const { rows } = await db.query(`
       SELECT oi.order_item_id, oi.pieces, p.bundle_size FROM order_items oi JOIN products p USING (product_id)
       WHERE oi.order_id = $1 AND ${PACKABLE}
@@ -546,6 +547,8 @@ router.post('/orders/:id(\\d+)/handoff', async (req, res) => {
   if (bundles.some((b) => !b.packed_at) && req.body.skip_check !== '1') {
     return back('Some bundles haven\'t been checked. Check them, or tick "Send it without every bundle checked".');
   }
+  const { rows: openShips } = await query(`SELECT shipment_id FROM shipments WHERE order_id = $1 AND status IN ('planned', 'scheduled', 'loaded', 'out', 'arrived') ORDER BY ship_no`, [orderId]);
+  if (openShips.length) return res.redirect(`/shipments/${openShips[0].shipment_id}?error=${encodeURIComponent('This order has a shipment open. Hand it over here instead.')}`);
   const method = req.body.method === 'delivery' ? 'delivery' : 'pickup';
   const clean = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
   const Controls = require('../controls');
@@ -561,6 +564,7 @@ router.post('/orders/:id(\\d+)/handoff', async (req, res) => {
       WHERE order_id = $1`, [orderId, userName(), method, clean(req.body.received_by), clean(req.body.note)]);
     await syncOrderSupplies(db, orderId, userName());
     await require('../reservations').sync(db, orderId, userName(), null);
+    await require('../dispatch').recordHandoff(db, orderId, method, clean(req.body.received_by), clean(req.body.note), userName());
     // Saved with the handoff, so the invoice update can't be lost (Tyler 2026-12-22).
     await qbo.invoiceNeeded(db, orderId, { reason: 'Picked up or delivered', by: userName() });
   });
@@ -575,3 +579,4 @@ router.post('/orders/:id(\\d+)/handoff', async (req, res) => {
 
 module.exports = router;
 module.exports.resolve = resolve;
+module.exports.ensureBundles = ensureBundles;

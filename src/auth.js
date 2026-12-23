@@ -34,6 +34,8 @@ const PERMISSIONS = {
   quality: 'Pass or fail work orders at quality control',
   costs: 'See costs, margins and job profitability',
   cost_setup: 'Set labor rates (wages), machine rates and how job costs are worked out',
+  dispatch: 'Plan deliveries and pickups: dispatch calendar, trucks, drivers and routes',
+  driver: 'Use the driver screen: load, deliver, photos and signatures (no prices)',
   credit: 'Set credit limits, holds, deposits and pricing agreements, and approve credit or margin exceptions',
   purchasing: 'Write purchase orders, edit supplier details and supplier prices, send POs to suppliers',
   purchase_approve: 'Approve purchase orders over the approval amount, and release quarantined material',
@@ -44,9 +46,9 @@ const PERMISSIONS = {
 
 const ROLE_DEFAULTS = {
   admin: Object.keys(PERMISSIONS),
-  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality', 'costs', 'credit', 'purchasing', 'purchase_approve', 'receiving', 'schedule'],
+  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality', 'costs', 'credit', 'purchasing', 'purchase_approve', 'receiving', 'schedule', 'dispatch', 'driver'],
   sales: ['prices', 'quotes', 'approve', 'customers', 'drawings'],
-  production: ['drawings', 'production', 'inventory', 'receiving'],
+  production: ['drawings', 'production', 'inventory', 'receiving', 'driver'],
 };
 
 const SESSION_DAYS = 30;

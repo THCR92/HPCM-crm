@@ -496,7 +496,8 @@
     try {
       const d = await (await fetch(`${portal ? '/portal' : '/orders'}/delivery-charge?address=${encodeURIComponent(h.job_address_text)}`)).json();
       if (d.charge !== undefined) {
-        deliveryNote = `${onSite ? 'We\'ll bring the roll former to the job address. ' : ''}About ${d.miles} miles from our shop: ${onSite ? 'trip charge, same as delivery,' : 'delivery'} $${d.charge.toFixed(2)} ($50 up to 10 miles; farther, $50 plus $0.55 a mile for the round-trip miles past 10).`;
+        // Customers see the charge, not the rate schedule (Tyler 2026-12-23).
+        deliveryNote = `${onSite ? 'We\'ll bring the roll former to the job address. ' : ''}About ${d.miles} miles from our shop: ${onSite ? 'trip charge, same as delivery,' : 'delivery'} $${d.charge.toFixed(2)}${portal ? '.' : ' ($50 up to 10 miles; farther, $50 plus $0.55 a mile for the round-trip miles past 10).'}`;
         // Staff can change it; a customer's quote always gets the figured charge.
         if (portal || !Number(h.delivery_charge) || Number(h.delivery_charge) === deliveryAuto) setDelivery(d.charge);
         deliveryAuto = d.charge;

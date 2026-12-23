@@ -483,7 +483,14 @@ async function actual(db, orderId, { now = Date.now(), est = null } = {}) {
   const supplierCredit = sum(oc.filter((x) => x.kind === 'supplier_credit'), (x) => x.amount);
   const { rows: [o] } = await db.query('SELECT fulfillment::text AS fulfillment, status::text AS status, handed_off_at FROM orders WHERE order_id = $1', [orderId]);
   let delivery = got('delivery') + extra.delivery;
-  if (['delivery', 'run_on_site'].includes(o.fulfillment) && !oc.some((x) => x.kind === 'delivery') && !hand.some((x) => x.kind === 'delivery')) {
+  // Deliveries on dispatch runs: their share of each run (truck, trailer, fuel, driver), freight
+  // and unloading. Driver time typed in by hand isn't added on top, so it isn't counted twice.
+  const ship = await require('./dispatch').orderDeliveryCost(db, orderId);
+  if (ship.count) {
+    delivery = got('delivery') + ship.total;
+    if (extra.delivery) notes.push('Delivery time entered by hand left out: the truck runs carry the driver time');
+    for (const m of ship.missing) if (!missing.includes(m)) missing.push(m);
+  } else if (['delivery', 'run_on_site'].includes(o.fulfillment) && !oc.some((x) => x.kind === 'delivery') && !hand.some((x) => x.kind === 'delivery')) {
     delivery = e.costs.delivery; if (e.costs.delivery) { provisional = true; notes.push('Delivery is the estimate (no truck cost entered)'); }
   }
   let packaging = got('packaging') + extra.packaging;

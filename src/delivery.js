@@ -20,6 +20,13 @@ const io = {
   },
 };
 
+async function maxMiles() {
+  try {
+    const { rows: [s] } = await require('./db').query("SELECT value FROM app_settings WHERE key = 'delivery_auto_max_miles'");
+    return s && s.value !== '' ? Number(s.value) : 300;
+  } catch { return 300; }
+}
+
 async function geocode(address) {
   const census = await io.getJson(`https://geocoding.geo.census.gov/geocoder/locations/onelineaddress?${new URLSearchParams({
     address, benchmark: 'Public_AR_Current', format: 'json' })}`).catch(() => null);
@@ -48,7 +55,12 @@ async function quote(address) {
       const route = await io.getJson(`https://router.project-osrm.org/route/v1/driving/${SHOP.lon},${SHOP.lat};${at.lon},${at.lat}?overview=false`);
       if (!route || route.code !== 'Ok' || !route.routes || !route.routes[0]) throw new Error('no route');
       const miles = Math.round((route.routes[0].distance / 1609.344) * 10) / 10;
-      result = { miles, charge: chargeFor(miles), matched: at.matched };
+      // Past the usual delivery area (about 300 miles), the office prices it or arranges freight
+      // (Tyler 2026-12-23).
+      const max = await maxMiles();
+      result = max !== null && miles > max
+        ? { miles, far: true, matched: at.matched, error: `About ${miles} miles from our shop. Deliveries that far are priced one by one (or sent by freight): the office will set the charge.` }
+        : { miles, charge: chargeFor(miles), matched: at.matched };
     }
   } catch (err) {
     return { error: 'The map service didn\'t answer, so the office will set the delivery charge.' };
@@ -59,4 +71,4 @@ async function quote(address) {
 
 const RULE = `$${BASE} up to ${FREE_MILES} miles from our shop; farther, $${BASE} plus $${PER_MILE.toFixed(2)} a mile for the round-trip miles past ${FREE_MILES}`;
 
-module.exports = { quote, chargeFor, io, RULE, BASE, FREE_MILES, PER_MILE };
+module.exports = { quote, chargeFor, io, RULE, BASE, FREE_MILES, PER_MILE, SHOP, geocode, maxMiles };

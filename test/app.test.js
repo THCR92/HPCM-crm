@@ -4792,3 +4792,175 @@ test('job costing: estimate kept when ordered, several coils, partial and undone
   await query('UPDATE supplier_items SET active = false WHERE supplier_id = $1', [sup.supplier_id]);
   for (const k of keep) await setting(k.key, k.value);
 });
+
+test('dispatch: partial shipments, two orders on one truck, wrong bundles, release checks, failed and repeated saves, one invoice, costs, held notices, 300 miles', async () => {
+  const X = require('../src/dispatch');
+  const qbo = require('../src/qbo');
+  const where = (res) => decodeURIComponent(res.headers.get('location') || '');
+  const form = (path, body, cookie) => fetch(base + path, { method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(cookie ? { cookie } : {}) }, body: new URLSearchParams(body).toString() }).then(where);
+  const { rows: [c] } = await query("INSERT INTO customers (display_name, email) VALUES ('Dispatch ' || gen_random_uuid(), 'site@example.com') RETURNING customer_id");
+  const cust = c.customer_id;
+  const pbr = await productId('PNL-PBR-26');
+  const make = async (lines, ready = true) => {
+    const out = await (await post('/orders', { customer_id: cust, job_name: 'Barn', need_by: '2030-06-10', accessories_checked: true, closures: 'none', auto_screws: false,
+      fulfillment: 'delivery', job_address_text: '12 Far Rd, Cheyenne, WY 82001', sections: [{ area: 'wall', items: lines }] })).json();
+    assert.ok(out.order_id, JSON.stringify(out));
+    await query("UPDATE orders SET job_address_text = '12 Far Rd, Cheyenne, WY 82001', fulfillment = 'delivery' WHERE order_id = $1", [out.order_id]);
+    assert.match(await form(`/orders/${out.order_id}/status`, { status: 'confirmed' }), /^\/orders\/\d+$/);
+    if (ready) {
+      await addPhotos(out.order_id);
+      assert.match(await form(`/orders/${out.order_id}/status`, { status: 'ready', tick_all: '1' }), /^\/orders\/\d+$/);
+    }
+    await X.bundles({ query }, out.order_id);
+    await query("UPDATE order_bundles SET packed_at = now(), packed_by = 'T' WHERE order_item_id IN (SELECT order_item_id FROM order_items WHERE order_id = $1)", [out.order_id]);
+    return out.order_id;
+  };
+  const bundlesOf = async (id) => (await query(`SELECT b.bundle_id, oi.line_no FROM order_bundles b JOIN order_items oi USING (order_item_id) WHERE oi.order_id = $1 ORDER BY oi.line_no, b.seq`, [id])).rows;
+  const st = async (id) => (await query('SELECT status FROM orders WHERE order_id = $1', [id])).rows[0].status;
+  const ship = async (id) => (await query('SELECT * FROM shipments WHERE shipment_id = $1', [id])).rows[0];
+  const realInvoiceNeeded = qbo.invoiceNeeded;
+  const invoiced = [];
+  qbo.invoiceNeeded = async (db, orderId, why) => { invoiced.push([orderId, why.reason]); };
+  try {
+    const a = await make([{ product_id: pbr, pieces: 4, length_in: 150, unit_price: 5 }, { product_id: pbr, pieces: 2, length_in: 100, unit_price: 5 }]);
+    const b = await make([{ product_id: pbr, pieces: 3, length_in: 120, unit_price: 5 }]);
+    const [a1, a2] = await bundlesOf(a);
+    const [b1] = await bundlesOf(b);
+
+    // Partial shipment: only line 1 now. The same bundle can't go on a second shipment.
+    const s1 = Number((await form(`/orders/${a}/shipments`, { kind: 'local_delivery', bundle_id: a1.bundle_id })).match(/\/shipments\/(\d+)/)[1]);
+    assert.match(await form(`/orders/${a}/shipments`, { kind: 'local_delivery', bundle_id: a1.bundle_id }), /already on shipment 1/);
+    const sb = Number((await form(`/orders/${b}/shipments`, { kind: 'local_delivery' })).match(/\/shipments\/(\d+)/)[1]);
+    assert.strictEqual((await ship(s1)).address_text, '12 Far Rd, Cheyenne, WY 82001');
+
+    // Scanning: the other order's bundle and this order's other line are caught.
+    assert.match(await form(`/shipments/${s1}/scan`, { code: `B${b1.bundle_id}`, step: 'load' }), /WRONG ORDER/);
+    assert.match(await form(`/shipments/${s1}/scan`, { code: `B${a2.bundle_id}`, step: 'load' }), /isn't on this shipment/);
+    assert.match(await form(`/shipments/${s1}/scan`, { code: `B${a1.bundle_id}`, step: 'load' }), /✓ line 1/);
+    assert.match(await form(`/shipments/${s1}/scan`, { code: `B${a1.bundle_id}`, step: 'load' }), /Already done/);
+
+    // Credit hold stops it leaving.
+    await query("UPDATE customers SET credit_hold = true, credit_hold_reason = 'Past due' WHERE customer_id = $1", [cust]);
+    assert.match(await form(`/shipments/${s1}/status`, { to: 'out' }), /Not released: .*credit hold/);
+    await query('UPDATE customers SET credit_hold = false WHERE customer_id = $1', [cust]);
+
+    // Incomplete production: an order still Ordered with its work order not made can't be loaded.
+    const cOrd = await make([{ product_id: pbr, pieces: 2, length_in: 100, unit_price: 5 }], false);
+    const scRes = await form(`/orders/${cOrd}/shipments`, { kind: "local_delivery" });
+    const sc = Number((scRes.match(/\/shipments\/(\d+)/) || assert.fail(scRes))[1]);
+    assert.ok(X.blocking(await X.releaseChecks({ query }, sc)).some((x) => x.kind === 'work_order'));
+    assert.match(await form(`/shipments/${sc}/status`, { to: 'out' }), /Work order W1/);
+
+    // Two orders on one truck run. Equipment limits are only what's entered: none yet, so warnings.
+    const { rows: [drv] } = await query("INSERT INTO drivers (name) VALUES ('Dale') RETURNING driver_id");
+    const { rows: [trk] } = await query("INSERT INTO vehicles (kind, name, cost_per_mile) VALUES ('truck', 'GMC 3500HD AT4 test', 1) RETURNING vehicle_id");
+    const run = Number((await form('/dispatch/runs', { run_date: '2030-06-01' })).match(/runs\/(\d+)/)[1]);
+    const { rows: [rv] } = await query('SELECT version FROM dispatch_runs WHERE run_id = $1', [run]);
+    await form(`/dispatch/runs/${run}`, { version: rv.version, run_date: '2030-06-01', depart_at: '07:00', driver_id: drv.driver_id, truck_id: trk.vehicle_id });
+    await form(`/shipments/${s1}/run`, { run_id: run });
+    await form(`/shipments/${sb}/run`, { run_id: run });
+    let conf = await X.runConflicts({ query }, run);
+    assert.ok(conf.some((x) => x.kind === 'specs' && !x.blocking));
+    assert.ok(conf.some((x) => x.kind === 'length_unknown'));
+    assert.ok(conf.some((x) => x.kind === 'payload_unknown' || x.kind === 'weight_unknown'));
+    // A deck shorter than the 12.5' pieces is a conflict; another run with the same truck too.
+    await query('UPDATE vehicles SET deck_length_ft = 10, payload_lb = 3000 WHERE vehicle_id = $1', [trk.vehicle_id]);
+    const run2 = Number((await form('/dispatch/runs', { run_date: '2030-06-01' })).match(/runs\/(\d+)/)[1]);
+    await query('UPDATE dispatch_runs SET truck_id = $2, depart_at = $3 WHERE run_id = $1', [run2, trk.vehicle_id, '08:00']);
+    conf = await X.runConflicts({ query }, run);
+    assert.ok(conf.some((x) => x.kind === 'length' && x.blocking), JSON.stringify(conf));
+    assert.ok(conf.some((x) => x.kind === 'vehicle_double'));
+    assert.ok(conf.some((x) => x.kind === 'authorized' && !x.blocking));
+    await query("UPDATE dispatch_runs SET status = 'cancelled' WHERE run_id = $1", [run2]);
+    // Stale screen: an edit made from an old copy is refused.
+    assert.match(await form(`/dispatch/runs/${run}`, { version: rv.version, run_date: '2030-06-01', driver_id: drv.driver_id }), /Someone else changed this run/);
+
+    // Route (free map service) and the suggested order.
+    assert.match(await form(`/dispatch/runs/${run}/plan`, {}), /About [\d.]+ miles/);
+    const { rows: [planned] } = await query('SELECT planned_miles, route_detail FROM dispatch_runs WHERE run_id = $1', [run]);
+    assert.ok(Number(planned.planned_miles) > 0);
+    assert.strictEqual(planned.route_detail.suggested.length, 2);
+    assert.ok((await (await fetch(`${base}/dispatch/runs/${run}`)).text()).includes('planning help, not a safety clearance'));
+
+    // Notices are held (not turned on); a repeat doesn't add a second.
+    await X.notify({ query }, s1, 'out');
+    await X.notify({ query }, s1, 'out');
+    const { rows: nts } = await query("SELECT status FROM shipment_notices WHERE shipment_id = $1 AND kind = 'out'", [s1]);
+    assert.deepStrictEqual(nts.map((n) => n.status), ['held']);
+
+    // The driver's phone, signed in as Production: deliver then finish; a repeated save is done once.
+    const prodCookie = await signIn('production');
+    const api = (id, body) => fetch(`${base}/driver/api/shipments/${id}`, { method: 'POST', headers: { 'Content-Type': 'application/json', cookie: prodCookie }, body: JSON.stringify(body) })
+      .then(async (r) => ({ status: r.status, ...(await r.json()) }));
+    const driverPage = await (await fetch(`${base}/driver?date=2030-06-01`, { headers: { cookie: prodCookie } })).text();
+    assert.ok(driverPage.includes('Dale') || driverPage.includes('Run'), 'driver page');
+    assert.ok(!/\$\d/.test(driverPage), 'no prices on the driver screen');
+    await query("UPDATE shipments SET status = 'out' WHERE shipment_id IN ($1, $2)", [s1, sb]);
+    assert.strictEqual((await api(s1, { action: 'deliver', codes: [`B${a1.bundle_id}`], token: X.uuid() })).ok, true);
+    assert.match((await api(s1, { action: 'complete', recipient_name: 'Sam', token: X.uuid() })).error, /signature/);
+    const sig = 'data:image/png;base64,iVBORw0KGgo=';
+    const tok = X.uuid();
+    const first = await api(s1, { action: 'complete', recipient_name: 'Sam', signature: sig, token: tok });
+    assert.strictEqual(first.status, 'delivered', JSON.stringify(first));
+    const again = await api(s1, { action: 'complete', recipient_name: 'Sam', signature: sig, token: tok });
+    assert.strictEqual(again.repeated, true);
+    assert.strictEqual((await query("SELECT count(*)::int AS n FROM bundle_events WHERE shipment_id = $1 AND action = 'delivered'", [s1])).rows[0].n, 1);
+    // Line 2 is still to go, so the order isn't completed.
+    const prog = await X.progress({ query }, a);
+    assert.deepStrictEqual(prog.map((l) => [l.delivered, l.remaining]), [[4, 0], [0, 2]]);
+    assert.strictEqual(await st(a), 'ready');
+
+    // Order B's delivery fails: its bundle goes back to the order to send again.
+    assert.strictEqual((await api(sb, { action: 'fail', kind: 'customer_unavailable', note: 'Gate locked', token: X.uuid() })).ok, true);
+    assert.strictEqual((await ship(sb)).status, 'failed');
+    assert.strictEqual((await query('SELECT count(*)::int AS n FROM shipment_bundles WHERE bundle_id = $1 AND live', [b1.bundle_id])).rows[0].n, 0);
+
+    // The rest of order A is picked up: the order completes, with one invoice update and the
+    // Ready one before it (never one per shipment).
+    const s2 = Number((await form(`/orders/${a}/shipments`, { kind: 'pickup' })).match(/\/shipments\/(\d+)/)[1]);
+    assert.match(await form(`/shipments/${s2}/complete`, { recipient_name: 'Pat', signature: sig, all_bundles: '1' }), /Picked up: 1 bundle\. The order is completed/);
+    assert.strictEqual(await st(a), 'completed');
+    assert.deepStrictEqual(invoiced.filter((x) => x[0] === a).map((x) => x[1]), ['Marked Ready', 'Picked up or delivered']);
+    assert.match(await form(`/shipments/${s2}/complete`, { recipient_name: 'Pat', signature: sig, all_bundles: '1' }), /Already picked up/);
+
+    // Costs: the run's truck miles, fuel and driver split between the stops by their miles.
+    await query("INSERT INTO app_settings (key, value) VALUES ('driver_cost_per_hour', '30'), ('fuel_cost_per_mile', '0.5') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value");
+    await query("UPDATE dispatch_runs SET actual_miles = 100, started_at = '2030-06-01 07:00-06', finished_at = '2030-06-01 09:00-06' WHERE run_id = $1", [run]);
+    const rc = await X.runCost({ query }, run);
+    assert.deepStrictEqual([rc.truck, rc.fuel, rc.driver, rc.total], [100, 50, 60, 210]);
+    // Fuel already in the mile rate isn't added again.
+    await query('UPDATE vehicles SET mile_rate_includes_fuel = true WHERE vehicle_id = $1', [trk.vehicle_id]);
+    assert.strictEqual((await X.runCost({ query }, run)).total, 160);
+    const c1 = await X.shipmentCost({ query }, s1);
+    const cb = await X.shipmentCost({ query }, sb);
+    assert.strictEqual(Math.round((c1.total + cb.total) * 100) / 100, 160);
+    const jc = await require('../src/job-cost').actual({ query }, a);
+    assert.strictEqual(jc.costs.delivery, c1.total);
+    await query("UPDATE app_settings SET value = '' WHERE key IN ('driver_cost_per_hour', 'fuel_cost_per_mile')");
+
+    // The old Picked up / Delivered page records a shipment, and sends people to an open one.
+    const d = await make([{ product_id: pbr, pieces: 2, length_in: 100, unit_price: 5 }]);
+    assert.match(await form(`/orders/${d}/handoff`, { method: 'pickup', received_by: 'Lee' }), /^\/orders\/\d+$/);
+    const { rows: hs } = await query('SELECT status, recipient_name FROM shipments WHERE order_id = $1', [d]);
+    assert.deepStrictEqual(hs, [{ status: 'picked_up', recipient_name: 'Lee' }]);
+    assert.match(await form(`/orders/${b}/shipments`, { kind: 'pickup' }), /\/shipments\/\d+/);
+    assert.match(await form(`/orders/${b}/handoff`, { method: 'pickup', received_by: 'Lee' }), /has a shipment open/);
+
+    // Pages load.
+    for (const p of ['/dispatch', '/dispatch?view=month', '/dispatch?view=day&date=2030-06-01', '/pickups', '/dispatch/equipment', '/dispatch/reports?from=2020-01-01&to=2031-01-01',
+      `/shipments/${s1}`, `/shipments/${s2}`, `/orders/${a}`, `/customers/${cust}`, `/driver?date=2030-06-01`]) {
+      const r = await fetch(base + p);
+      assert.strictEqual(r.status, 200, p);
+    }
+
+    // Deliveries past 300 miles: priced by the office.
+    await query("INSERT INTO app_settings (key, value) VALUES ('delivery_auto_max_miles', '10') ON CONFLICT (key) DO UPDATE SET value = '10'");
+    const far = await Delivery.quote('99 Far Rd, Laramie, WY');
+    assert.strictEqual(far.far, true);
+    assert.match(far.error, /priced one by one/);
+    await query("UPDATE app_settings SET value = '300' WHERE key = 'delivery_auto_max_miles'");
+  } finally {
+    qbo.invoiceNeeded = realInvoiceNeeded;
+  }
+});

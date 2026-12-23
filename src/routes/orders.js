@@ -1591,6 +1591,7 @@ router.get('/:id(\\d+)', async (req, res) => {
     ${await require('./controls').orderSection(o)}
     ${await require('./work-orders').orderSection(o)}
     ${await require('./schedule').orderSection(o)}
+    ${await require('./dispatch').orderSection(o)}
     ${await require('./profit').orderSection(o)}
     ${production}
     ${await historySection(o)}`,

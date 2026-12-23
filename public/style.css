@@ -621,3 +621,39 @@ ul.plain li { padding: .2rem 0; border-bottom: 1px solid #eef0f3; }
   .squeue { width: 100%; max-height: none; }
 }
 main:has(.sched-wrap) { max-width: none; }
+
+/* Dispatch (2026-12-23) */
+.checks { list-style: none; padding-left: 0; }
+.checks li.bad { color: #b42318; }
+.checks li.warn { color: #9a6700; }
+.good { color: #1a7f37; }
+.warn-text { color: #9a6700; }
+.badge.ship-delivered, .badge.ship-picked_up { background: #dafbe1; color: #1a7f37; }
+.badge.ship-failed, .badge.ship-cancelled { background: #ffebe9; color: #b42318; }
+.badge.ship-out, .badge.ship-arrived, .badge.ship-loaded { background: #fff8c5; color: #7d4e00; }
+.dispatch-grid { display: flex; flex-wrap: wrap; margin: 0 -4px; }
+.dispatch-day { flex: 1 1 13%; min-width: 150px; margin: 4px; padding: 6px; border: 1px solid #ddd; border-radius: 6px; background: #fff; }
+.dispatch-grid.day .dispatch-day { flex-basis: 100%; }
+.dispatch-grid.month .dispatch-day { min-width: 120px; }
+.dispatch-day.today { border-color: #c8102e; }
+.dispatch-day h3 { margin: 0 0 6px; font-size: 14px; }
+.run-card { border: 1px solid #ccc; border-left: 4px solid #3a5a80; border-radius: 4px; padding: 6px; margin-bottom: 6px; font-size: 13px; }
+.run-card.has-conflict { border-left-color: #b42318; }
+.run-card.pickup { border-left-color: #1a7f37; }
+.run-card ol { margin: 4px 0; padding-left: 18px; }
+.scan-big input { font-size: 20px; padding: 8px; }
+canvas.sig { display: block; width: 100%; max-width: 600px; height: 160px; border: 1px dashed #888; background: #fff; touch-action: none; }
+.sig-img { max-width: 300px; border: 1px solid #ddd; }
+img.thumb { height: 90px; margin: 2px; border-radius: 4px; }
+.drv-sync { position: sticky; top: 0; z-index: 5; padding: 8px 12px; background: #dafbe1; color: #1a7f37; font-weight: 600; }
+.drv-sync.waiting { background: #fff8c5; color: #7d4e00; }
+.drv-stop .big-btn { font-size: 18px; padding: 12px 16px; }
+.drv-bundles { list-style: none; padding: 0; }
+.drv-bundles li { padding: 8px 0; border-bottom: 1px solid #eee; font-size: 16px; }
+.drv-bundles li.done { color: #1a7f37; }
+.drv-bundles input[type=checkbox] { width: 24px; height: 24px; vertical-align: middle; }
+.drv-actions, .drv-finish { margin-top: 10px; }
+.drv-actions .btn, .drv-finish .btn { margin: 4px 4px 4px 0; }
+.drv-scan { font-size: 18px; padding: 8px; width: 100%; max-width: 320px; }
+.stat-row { display: flex; flex-wrap: wrap; }
+.stat-row .card { margin: 4px; flex: 1 1 200px; }
