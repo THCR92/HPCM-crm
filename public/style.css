@@ -549,3 +549,25 @@ tr.line-held td { background: #fdecea; -webkit-print-color-adjust: exact; print-
 .co-form { margin: .75rem 0; }
 .history .change-order { border-left: 4px solid #ccc; }
 .pending-files { margin: .75rem 0; }
+
+/* Purchasing (Tyler 2026-12-23) */
+.stats { display: flex; flex-wrap: wrap; margin: 0 -.3rem 1rem; }
+.stats .stat { flex: 1 1 9rem; margin: .3rem; padding: .7rem .9rem; text-decoration: none; color: var(--ink); }
+.stats .stat b { display: block; font-size: 1.5rem; }
+.stats .stat span { color: var(--muted); font-size: .85rem; }
+.stats .stat.warn b { color: var(--warn); }
+.badge.po-awaiting_approval { background: #fff1d6; color: #8a5a00; }
+.badge.po-approved, .badge.po-sent, .badge.po-acknowledged, .badge.po-in_transit { background: #e3eefb; color: #1f5f8b; }
+.badge.po-partial { background: #fff1d6; color: #8a5a00; }
+.badge.po-received, .badge.po-closed { background: #d3eed9; color: #145826; }
+.badge.po-cancelled { background: #f3e1e1; color: #8a2a2a; }
+tr.warn-row td { background: #fff8ec; }
+.actions form.inline, .actions details.inline, .actions .btn { display: inline-block; margin: 0 .4rem .4rem 0; vertical-align: top; }
+details.inline > summary { list-style: none; }
+.receive-line { margin-bottom: .8rem; }
+.receive-line legend { font-weight: 600; }
+.receive-row { border-top: 1px dashed var(--line); padding-top: .4rem; }
+.receive-form input, .receive-form .btn.big { font-size: 1.05rem; min-height: 2.6rem; }
+.po-head { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #1d315e; }
+.po-head h1 { color: #1d315e; margin: 0; text-align: right; }
+.po-print .cols { display: flex; } .po-print .cols > div { flex: 1; }

@@ -4107,3 +4107,239 @@ test('one set of rules: Done ticks, work orders, pack and hand-off check credit,
     await query('UPDATE customers SET credit_limit = NULL, credit_hold = false WHERE customer_id = $1', [cust]);
   }
 });
+
+test('purchasing: approval, coil on the way for orders, partial and duplicate receipts, quarantine, short supplier, cancel, freight, landed cost, reorder', async () => {
+  const P = require('../src/purchasing');
+  const { tx } = require('../src/db');
+  const form = (path, body, cookie) => fetch(base + path, { method: 'POST', body: new URLSearchParams(body), redirect: 'manual', ...(cookie ? { headers: { cookie } } : {}) });
+  const where = (res) => decodeURIComponent((res.headers.get('location') || '').replace(/\+/g, ' '));
+  const one = async (sql, params) => (await query(sql, params)).rows[0];
+  const n = (v) => Number(v);
+  const u = Math.random().toString(36).slice(2, 8);
+  const sup = await one("INSERT INTO suppliers (name, lead_time_days, order_email) VALUES ($1, 10, 'po@example.com') RETURNING supplier_id", [`PO Sup ${u}`]);
+  const col = await one("INSERT INTO colors (name, finish, supplier_id) VALUES ($1, 'smooth', $2) RETURNING color_id", [`PO Test ${u}`, sup.supplier_id]);
+  await query('INSERT INTO color_gauges (color_id, gauge_id) SELECT $1, gauge_id FROM gauges ON CONFLICT DO NOTHING', [col.color_id]).catch(() => {});
+  const { gauge_id: g26 } = await one('SELECT gauge_id FROM gauges WHERE gauge = 26');
+  const pbr = await productId('PNL-PBR-26');
+  const { coil_width_in: width } = await one('SELECT pp.coil_width_in FROM products p JOIN panel_profiles pp USING (profile_id) WHERE p.product_id = $1', [pbr]);
+  const line = async (id) => one('SELECT * FROM coil_line_needs WHERE order_id = $1', [id]);
+
+  // An order for 10 x 25' PBR (255 LF with waste) with no coil at all: short.
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('PO cust ' || gen_random_uuid()) RETURNING customer_id");
+  const out = await (await post('/orders', { customer_id: c.customer_id, job_name: 'PO', need_by: '2027-02-15',
+    sections: [{ area: 'wall', items: [{ product_id: pbr, color_id: col.color_id, pieces: 10, length_in: 300, unit_price: 5 }] }] })).json();
+  const order = Number(out.redirect.split('/').pop());
+  await form(`/orders/${order}/status`, { status: 'confirmed', need_by: '2027-02-15' });
+  assert.strictEqual(n((await line(order)).short_lf), 255);
+
+  // A buyer writes a PO: one coil line (by the pound, about 400 LF) and a box of screws.
+  let res = await form('/purchasing/orders', { supplier_id: sup.supplier_id, expected_on: '2027-01-20' });
+  const poId = Number(where(res).match(/orders\/(\d+)/)[1]);
+  res = await form(`/purchasing/orders/${poId}/lines`, { kind: 'coil', color_id: col.color_id, gauge_id: g26, width_in: width, qty: 2000, uom: 'lb',
+    unit_cost: 1.5, est_lf: 400, est_weight_lb: 2000 });
+  assert.ok(!/error=/.test(where(res)), where(res));
+  // Its own stocked item, so the landed cost it gets doesn't change other tests' margins.
+  const screws = (await one(`INSERT INTO products (sku, name, category, pricing_unit, track_stock) VALUES ($1, $2, 'fastener', 'bag', true) RETURNING product_id`,
+    [`PO-SCR-${u}`, `PO test screws ${u}`])).product_id;
+  res = await form(`/purchasing/orders/${poId}/lines`, { kind: 'supply', product_id: screws, qty: 10, uom: 'box', unit_cost: 50, est_weight_lb: 50 });
+  assert.match(where(res), /counted in stock by the bag/);
+  res = await form(`/purchasing/orders/${poId}/lines`, { kind: 'supply', product_id: screws, qty: 10, uom: 'bag', unit_cost: 50, est_weight_lb: 50 });
+  assert.ok(!/error=/.test(where(res)), where(res));
+  // A coil line without footage is refused: orders couldn't count on it.
+  res = await form(`/purchasing/orders/${poId}/lines`, { kind: 'coil', color_id: col.color_id, gauge_id: g26, width_in: width, qty: 1, uom: 'coil' });
+  assert.match(where(res), /footage/);
+
+  // Freight 100 shared by value: coil 3000 of 3500 material -> 85.71; by weight 2000 of 2050 -> 97.56.
+  await form(`/purchasing/orders/${poId}/charges`, { kind: 'freight', amount: 100 });
+  const ls = await P.lines({ query }, poId);
+  const cs = await P.charges({ query }, poId);
+  const coilLine = ls.find((l) => l.kind === 'coil');
+  assert.strictEqual(P.allocate(ls, cs, 'value').byId.get(coilLine.po_line_id).share, 85.71);
+  assert.strictEqual(P.allocate(ls, cs, 'weight').byId.get(coilLine.po_line_id).share, 97.56);
+  const byValue = P.allocate(ls, cs, 'value');
+  assert.strictEqual(byValue.total, 3600);
+  assert.strictEqual(Math.round([...byValue.byId.values()].reduce((a, x) => a + x.share, 0) * 100) / 100, 100);
+
+  // Over the approval amount (3600 > 1000): a buyer without approval submits, it waits; a manager approves.
+  await query("UPDATE app_settings SET value = '1000' WHERE key = 'po_approval_over'");
+  const buyer = await signIn('sales', ['purchasing', 'receiving']);
+  const shop = await signIn('production');
+  res = await form('/purchasing/orders', { supplier_id: sup.supplier_id }, shop);
+  assert.strictEqual(res.status, 403);
+  res = await form(`/purchasing/orders/${poId}/submit`, {}, buyer);
+  assert.strictEqual((await P.load({ query }, poId)).status, 'awaiting_approval');
+  res = await form(`/purchasing/orders/${poId}/approve`, {}, buyer);
+  assert.strictEqual(res.status, 403);
+  assert.strictEqual(n((await line(order)).incoming_lf), 0, 'nothing counts as coming before approval');
+  res = await form(`/purchasing/orders/${poId}/approve`, {});
+  assert.strictEqual((await P.load({ query }, poId)).status, 'approved');
+
+  // Approved coil is coil on the way: the short order now counts on it, depending on it arriving.
+  const incId = (await P.lines({ query }, poId)).find((l) => l.kind === 'coil').incoming_id;
+  assert.ok(incId);
+  assert.strictEqual(n((await line(order)).incoming_lf), 255);
+  assert.strictEqual((await line(order)).status, 'incoming');
+  const deps = await P.dependentOrders({ query }, poId);
+  assert.ok(deps.some((d) => d.order_id === order));
+  assert.strictEqual(n((await one('SELECT on_hand FROM (SELECT sum(current_lf) AS on_hand FROM coils WHERE color_id = $1) x', [col.color_id])).on_hand || 0), 0, 'not on hand until received');
+  // The price went into the supplier's history? (no supplier item here, so nothing), and the email needs a tick.
+  res = await form(`/purchasing/orders/${poId}/email`, { to: 'po@example.com', subject: 'x', text: 'y' });
+  assert.match(where(res), /Tick the box/);
+  assert.strictEqual((await P.load({ query }, poId)).status, 'approved');
+  // Pages, the print copy and the PDF.
+  for (const p of ['/purchasing', '/purchasing/orders', `/purchasing/orders/${poId}`, `/purchasing/orders/${poId}/print`, `/purchasing/orders/${poId}/receive`,
+    `/purchasing/orders/${poId}/email`, '/purchasing/quarantine', '/purchasing/suppliers', `/purchasing/suppliers/${sup.supplier_id}`, '/purchasing/reorder', '/purchasing/settings']) {
+    res = await fetch(base + p);
+    assert.strictEqual(res.status, 200, p);
+  }
+  res = await fetch(`${base}/purchasing/orders/${poId}/pdf`);
+  assert.strictEqual(res.headers.get('content-type'), 'application/pdf');
+  assert.ok((await res.arrayBuffer()).byteLength > 1000);
+  res = await form(`/purchasing/orders/${poId}/mark`, { to: 'sent', via: 'phone' });
+  assert.strictEqual((await P.load({ query }, poId)).status, 'sent');
+
+  // Partial receipt: one 150 LF coil (750 lb), held for checking. Pressing Save twice adds nothing twice.
+  const token = require('crypto').randomUUID();
+  const receipt = { token, packing_slip: 'PS-1', row: ['0'], line_0: String(coilLine.po_line_id), lf_0: '150', weight_lb_0: '750', heat_number_0: 'H1', quarantine_0: '1' };
+  const [r1, r2] = await Promise.all([form(`/purchasing/orders/${poId}/receive`, receipt, buyer), form(`/purchasing/orders/${poId}/receive`, receipt, buyer)]);
+  assert.ok(!/error=/.test(where(r1)) && !/error=/.test(where(r2)), where(r1) + where(r2));
+  assert.strictEqual(n((await one('SELECT count(*) FROM po_receipts WHERE po_id = $1', [poId])).count), 1);
+  assert.strictEqual(n((await one('SELECT received_qty FROM purchase_order_lines WHERE po_line_id = $1', [coilLine.po_line_id])).received_qty), 750);
+  assert.strictEqual((await P.load({ query }, poId)).status, 'partial');
+  const q = await one('SELECT * FROM coils WHERE po_line_id = $1', [coilLine.po_line_id]);
+  assert.strictEqual(q.status, 'quarantine');
+  assert.strictEqual(q.heat_number, 'H1');
+  // Landed: (3000 + 85.71) / 2000 lb = 1.5429/lb; 750 lb over 150 LF = 7.7143/LF.
+  assert.strictEqual(n(q.cost_per_lf), 7.7143);
+  assert.strictEqual(n(q.supplier_cost_per_lf), 7.5);
+  // Quarantined coil can't be promised or run.
+  assert.strictEqual(n((await one("SELECT COALESCE(sum(lf), 0) AS s FROM coil_reservations WHERE coil_id = $1 AND status = 'active'", [q.coil_id])).s), 0);
+  const { order_item_id: item } = await one('SELECT order_item_id FROM order_items WHERE order_id = $1', [order]);
+  await assert.rejects(query('INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used) VALUES ($1, $2, 1, 120, 10)', [q.coil_id, item]), /quarantine/);
+  // The coil on the way shrank to the rest still coming (400 - 150), and the order still counts on it.
+  assert.strictEqual(n((await one('SELECT lf FROM coil_incoming WHERE incoming_id = $1', [incId])).lf), 250);
+  assert.strictEqual(n((await line(order)).incoming_lf), 250);
+  assert.strictEqual(n((await line(order)).short_lf), 5);
+  // Released: the order reserves the real coil first, the rest from what's still coming.
+  res = await form(`/purchasing/quarantine/${(await one('SELECT receipt_line_id FROM po_receipt_lines WHERE coil_id = $1', [q.coil_id])).receipt_line_id}`, { do: 'release' });
+  assert.strictEqual((await one('SELECT status FROM coils WHERE coil_id = $1', [q.coil_id])).status, 'in_stock');
+  assert.strictEqual(n((await line(order)).reserved_lf), 150);
+  assert.strictEqual(n((await line(order)).incoming_lf), 105);
+  assert.strictEqual(n((await line(order)).short_lf), 0);
+
+  // Two people receive the last 1300 lb at once with different receipts: the second is over the
+  // 110% limit (750 + 1300 + 1300 > 2200) and refused; the line is right either way.
+  const rest = (t) => ({ token: t, row: ['0'], line_0: String(coilLine.po_line_id), lf_0: '260', weight_lb_0: '1300' });
+  const [a, b] = await Promise.all([form(`/purchasing/orders/${poId}/receive`, rest(require('crypto').randomUUID()), buyer),
+    form(`/purchasing/orders/${poId}/receive`, rest(require('crypto').randomUUID()), buyer)]);
+  assert.strictEqual([a, b].filter((x) => /more than was ordered/.test(where(x))).length, 1, where(a) + where(b));
+  assert.strictEqual(n((await one('SELECT received_qty FROM purchase_order_lines WHERE po_line_id = $1', [coilLine.po_line_id])).received_qty), 2050);
+  assert.strictEqual((await one('SELECT status FROM coil_incoming WHERE incoming_id = $1', [incId])).status, 'received');
+  assert.strictEqual(n((await line(order)).reserved_lf), 255);
+  assert.strictEqual(n((await line(order)).incoming_lf), 0);
+  assert.strictEqual((await line(order)).status, 'covered');
+
+  // The screws: 4 of 10 boxes, then the supplier is short: the rest isn't coming. Stock goes up 4 once.
+  const screwLine = ls.find((l) => l.kind === 'supply');
+  const supplyBefore = n((await one('SELECT COALESCE(sum(qty_on_hand), 0) AS q FROM supply_stock WHERE product_id = $1', [screws])).q);
+  res = await form(`/purchasing/orders/${poId}/receive`, { token: require('crypto').randomUUID(), row: ['0'], line_0: String(screwLine.po_line_id), qty_0: '4' }, buyer);
+  assert.ok(!/error=/.test(where(res)), where(res));
+  assert.strictEqual(n((await one('SELECT COALESCE(sum(qty_on_hand), 0) AS q FROM supply_stock WHERE product_id = $1', [screws])).q), supplyBefore + 4);
+  assert.strictEqual((await P.load({ query }, poId)).status, 'partial');
+  res = await form(`/purchasing/orders/${poId}/backorder/${screwLine.po_line_id}`, { not_coming: '1', reason: 'Discontinued' });
+  assert.strictEqual((await P.load({ query }, poId)).status, 'received');
+  // A PO with receipts can't be cancelled; it closes.
+  res = await form(`/purchasing/orders/${poId}/cancel`, { reason: 'x' });
+  assert.match(where(res), /error=/);
+  res = await form(`/purchasing/orders/${poId}/close`, {});
+  assert.strictEqual((await P.load({ query }, poId)).status, 'closed');
+
+  // The freight bill comes in higher (300): landed cost is recorded as an adjustment; coil costs change
+  // from now on; the order's cost snapshot and logged production don't change.
+  const snapBefore = (await one('SELECT est_cost FROM orders WHERE order_id = $1', [order])).est_cost;
+  const charge = await one("SELECT charge_id FROM purchase_order_charges WHERE po_id = $1", [poId]);
+  await form(`/purchasing/orders/${poId}/charges/${charge.charge_id}/remove`, {});
+  await form(`/purchasing/orders/${poId}/charges`, { kind: 'freight', amount: 300, estimated: '0' });
+  res = await form(`/purchasing/orders/${poId}/recost`, { reason: 'Freight bill', final: '1' });
+  assert.match(where(res), /changed cost/);
+  const adj = (await query('SELECT * FROM landed_cost_adjustments WHERE po_id = $1 ORDER BY adjustment_id', [poId])).rows;
+  assert.ok(adj.length >= 2);
+  // Coil: (3000 + 257.14 freight share) / 2000 lb = 1.62857/lb -> 750 lb over 150 LF = 8.1428/LF.
+  assert.strictEqual(n((await one('SELECT cost_per_lf FROM coils WHERE coil_id = $1', [q.coil_id])).cost_per_lf), 8.1428);
+  assert.strictEqual(n((await one('SELECT landed_unit_cost FROM po_receipt_lines WHERE coil_id = $1', [q.coil_id])).landed_unit_cost), 1.5429, 'the receipt keeps what it was booked at');
+  assert.strictEqual((await one('SELECT est_cost FROM orders WHERE order_id = $1', [order])).est_cost, snapBefore);
+  assert.ok((await P.load({ query }, poId)).landed_final_at);
+  // Running it again with nothing changed adds nothing.
+  await form(`/purchasing/orders/${poId}/recost`, { reason: 'again' });
+  assert.strictEqual((await query('SELECT * FROM landed_cost_adjustments WHERE po_id = $1', [poId])).rows.length, adj.length);
+
+  // A second PO for coil the order no longer needs, then cancelled: its coil on the way goes.
+  res = await form('/purchasing/orders', { supplier_id: sup.supplier_id, expected_on: '2027-03-01' });
+  const po2 = Number(where(res).match(/orders\/(\d+)/)[1]);
+  await form(`/purchasing/orders/${po2}/lines`, { kind: 'slit_coil', color_id: col.color_id, gauge_id: g26, width_in: width, qty: 500, uom: 'lf', unit_cost: 1 });
+  await form(`/purchasing/orders/${po2}/submit`, {});
+  const l2 = (await P.lines({ query }, po2))[0];
+  assert.strictEqual((await one('SELECT status FROM coil_incoming WHERE incoming_id = $1', [l2.incoming_id])).status, 'open');
+  res = await form(`/purchasing/orders/${po2}/cancel`, { reason: 'Changed our mind' });
+  assert.strictEqual((await P.load({ query }, po2)).status, 'cancelled');
+  assert.strictEqual((await one('SELECT status FROM coil_incoming WHERE incoming_id = $1', [l2.incoming_id])).status, 'cancelled');
+
+  // Supplier short on coil an order counts on: "rest not coming" lets go and the order shows short again.
+  const out2 = await (await post('/orders', { customer_id: c.customer_id, job_name: 'PO2', need_by: '2027-02-15',
+    sections: [{ area: 'wall', items: [{ product_id: pbr, color_id: col.color_id, pieces: 20, length_in: 300, unit_price: 60 }] }] })).json();
+  const order2 = Number(out2.redirect.split('/').pop());
+  res = await form(`/orders/${order2}/status`, { status: 'confirmed', need_by: '2027-02-15' });
+  assert.ok(!/error=/.test(where(res)), where(res));
+  const shortBefore = n((await line(order2)).short_lf);
+  assert.ok(shortBefore > 0);
+  res = await form('/purchasing/orders', { supplier_id: sup.supplier_id, expected_on: '2027-03-01' });
+  const po3 = Number(where(res).match(/orders\/(\d+)/)[1]);
+  await form(`/purchasing/orders/${po3}/lines`, { kind: 'coil', color_id: col.color_id, gauge_id: g26, width_in: width, qty: 1000, uom: 'lf', unit_cost: 1 });
+  await form(`/purchasing/orders/${po3}/submit`, {});
+  assert.strictEqual(n((await line(order2)).short_lf), 0);
+  const l3 = (await P.lines({ query }, po3))[0];
+  res = await form(`/purchasing/orders/${po3}/backorder/${l3.po_line_id}`, { not_coming: '1', reason: 'Mill short' });
+  assert.strictEqual(n((await line(order2)).short_lf), shortBefore);
+  assert.strictEqual((await P.load({ query }, po3)).status, 'received', 'nothing more is coming');
+
+  // Reorder: order2 is short, so this coil is below its reorder point; ticking it makes a draft PO,
+  // never sent. Settings: minimum buy 1000, steps of 500.
+  res = await form('/purchasing/reorder/settings', { kind: 'coil', color_id: col.color_id, gauge_id: g26, width_in: width, order_min: 1000, order_increment: 500, usage_days: 90 });
+  assert.match(where(res), /Saved/);
+  const plans = await require('../src/purchasing-plan').coilPlans({ query });
+  const mine = plans.find((x) => x.color_id === col.color_id);
+  assert.ok(mine.below);
+  assert.strictEqual(mine.recommend % 500, 0);
+  assert.ok(mine.recommend >= 1000 && mine.recommend >= shortBefore);
+  res = await form('/purchasing/reorder/draft', { pick: mine.key });
+  assert.match(where(res), /draft/);
+  const draft = await one("SELECT * FROM purchase_orders WHERE supplier_id = $1 AND status = 'draft' ORDER BY po_id DESC LIMIT 1", [sup.supplier_id]);
+  assert.ok(draft);
+  assert.strictEqual(n((await P.lines({ query }, draft.po_id))[0].qty), mine.recommend);
+  assert.strictEqual(draft.sent_at, null);
+  // Supplier items: their code and color name, a price history, and no other supplier's paint.
+  res = await form(`/purchasing/suppliers/${sup.supplier_id}/items`, { kind: 'coil', supplier_code: 'X-1', description: 'Their coil', supplier_color_name: 'Night', color_id: col.color_id,
+    gauge_id: g26, width_in: width, uom: 'lf', unit_cost: '1.10', active: '1' });
+  assert.match(where(res), /Item added/);
+  const sItem = await one('SELECT * FROM supplier_items WHERE supplier_id = $1', [sup.supplier_id]);
+  res = await form(`/purchasing/suppliers/${sup.supplier_id}/items/${sItem.supplier_item_id}`, { kind: 'coil', supplier_code: 'X-1', description: 'Their coil', color_id: col.color_id,
+    gauge_id: g26, width_in: width, uom: 'lf', unit_cost: '1.25', active: '1' });
+  assert.match(where(res), /Saved/);
+  assert.deepStrictEqual((await query('SELECT unit_cost FROM supplier_prices WHERE supplier_item_id = $1 ORDER BY price_id', [sItem.supplier_item_id])).rows.map((r) => n(r.unit_cost)), [1.1, 1.25]);
+  const other = await one("INSERT INTO suppliers (name) VALUES ($1) RETURNING supplier_id", [`Other ${u}`]);
+  res = await form(`/purchasing/suppliers/${other.supplier_id}/items`, { kind: 'coil', description: 'Same color?', color_id: col.color_id, uom: 'lf', active: '1' });
+  assert.match(where(res), /another supplier's paint/);
+  res = await fetch(`${base}/purchasing/suppliers/${sup.supplier_id}/docs?kind=warranty`, { method: 'POST', body: Buffer.from('%PDF-1.4 test'), headers: { 'Content-Type': 'application/pdf', 'X-Filename': 'warranty.pdf' } });
+  assert.strictEqual(res.status, 200);
+  const rid = (await one('SELECT receipt_id FROM po_receipts WHERE po_id = $1 LIMIT 1', [poId])).receipt_id;
+  res = await fetch(`${base}/purchasing/receipts/${rid}/files?kind=certification`, { method: 'POST', body: Buffer.from('%PDF-1.4 cert'), headers: { 'Content-Type': 'application/pdf', 'X-Filename': 'cert.pdf' } });
+  assert.strictEqual(res.status, 200);
+  res = await fetch(`${base}/purchasing/orders/${poId}`);
+  assert.match(await res.text(), /cert\.pdf/);
+  res = await fetch(`${base}/labels/coils?receipt=${rid}`);
+  assert.strictEqual(res.status, 200);
+  await query("UPDATE app_settings SET value = '5000' WHERE key = 'po_approval_over'");
+  // Nothing went to QuickBooks.
+  assert.strictEqual(n((await one('SELECT count(*) FROM purchase_orders WHERE qbo_po_id IS NOT NULL OR qbo_bill_id IS NOT NULL')).count), 0);
+  void tx;
+});

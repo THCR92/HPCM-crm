@@ -420,5 +420,5 @@ async function backfillAll() {
 
 module.exports = {
   ACTIVE, sync, rebalance, fillShortages, lineNeeds, wasteAllowances, manualReserve, manualRelease, setHoldOff,
-  addIncoming, receiveIncoming, cancelIncoming, backfillAll, ReservationError, specKey, pick,
+  addIncoming, receiveIncoming, cancelIncoming, backfillAll, ReservationError, specKey, pick, release,
 };

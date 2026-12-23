@@ -232,11 +232,16 @@ router.get('/labels/order/:id(\\d+)', async (req, res) => {
 
 router.get('/labels/coils', async (req, res) => {
   const one = Number(req.query.id) || null;
-  const { rows } = await query(`SELECT * FROM v_coils WHERE ($1::int IS NULL AND status IN ('received', 'in_stock', 'on_machine')) OR coil_id = $1
+  // receipt=N: the coils that came in on one purchasing receipt (Tyler 2026-12-23).
+  const receipt = Number(req.query.receipt) || null;
+  const { rows } = receipt
+    ? await query(`SELECT v.* FROM v_coils v JOIN po_receipt_lines rl ON rl.coil_id = v.coil_id WHERE rl.receipt_id = $1 ORDER BY v.coil_tag`, [receipt])
+    : await query(`SELECT * FROM v_coils WHERE ($1::int IS NULL AND status IN ('received', 'in_stock', 'on_machine')) OR coil_id = $1
     ORDER BY coil_tag`, [one]);
+  const { rows: [rc] } = receipt ? await query('SELECT po_id FROM po_receipts WHERE receipt_id = $1', [receipt]) : { rows: [] };
   await labelPage(req, res, {
-    title: one ? `Label for coil ${rows[0]?.coil_tag || ''}` : 'Coil labels',
-    back: one ? `/coils/${one}` : '/coils',
+    title: one ? `Label for coil ${rows[0]?.coil_tag || ''}` : receipt ? 'Labels for the coils received' : 'Coil labels',
+    back: one ? `/coils/${one}` : rc ? `/purchasing/orders/${rc.po_id}` : '/coils',
     labels: rows.map((c) => ({
       code: `C${c.coil_id}`, big: c.coil_tag, title: c.color_label,
       lines: [`${c.gauge} ga · ${num(c.width_in, 3)}" wide · ${num(c.initial_lf, 0)} LF`, c.supplier_name, `Received ${date(c.received_on)}`],

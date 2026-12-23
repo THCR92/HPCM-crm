@@ -78,6 +78,7 @@ const NAV = [
   ['/colors', 'Colors'],
   ['/board', 'Shop board'],
   ['/work-orders', 'Work orders'],
+  ['/purchasing', 'Purchasing', 'purchasing|receiving|purchase_approve'],
   ['/shop', 'Shop photos', 'production'],
   ['menu', 'Reports'],
   ['/admin', 'Admin', 'admin'],
@@ -100,7 +101,7 @@ const menuButton = raw('<button type="button" class="menu-btn" aria-label="Menu"
 const layout = ({ title, active, body, scripts = [], bare = false, app = 'crm' }) => {
   const { currentUser, can, isAdmin } = require('./auth');
   const user = bare ? null : currentUser();
-  const allowed = ([, , perm]) => !perm || (perm === 'admin' ? isAdmin(user) : can(perm, user));
+  const allowed = ([, , perm]) => !perm || (perm === 'admin' ? isAdmin(user) : perm.split('|').some((p) => can(p, user)));
   const shown = NAV.filter(allowed);
   const menu = MENU.filter(allowed);
   const inMenu = menu.some(([href]) => href === active);

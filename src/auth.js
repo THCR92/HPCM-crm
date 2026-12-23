@@ -34,13 +34,17 @@ const PERMISSIONS = {
   quality: 'Pass or fail work orders at quality control',
   costs: 'See estimated costs and margins',
   credit: 'Set credit limits, holds, deposits and pricing agreements, and approve credit or margin exceptions',
+  purchasing: 'Write purchase orders, edit supplier details and supplier prices, send POs to suppliers',
+  purchase_approve: 'Approve purchase orders over the approval amount, and release quarantined material',
+  receiving: 'Receive material against purchase orders',
+  purchasing_admin: 'Set purchasing rules: approval amount, reorder settings, landed cost finalizing',
 };
 
 const ROLE_DEFAULTS = {
   admin: Object.keys(PERMISSIONS),
-  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality', 'costs', 'credit'],
+  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality', 'costs', 'credit', 'purchasing', 'purchase_approve', 'receiving'],
   sales: ['prices', 'quotes', 'approve', 'customers', 'drawings'],
-  production: ['drawings', 'production', 'inventory'],
+  production: ['drawings', 'production', 'inventory', 'receiving'],
 };
 
 const SESSION_DAYS = 30;
