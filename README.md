@@ -209,8 +209,18 @@ npm install
 export DATABASE_URL=postgres://user:password@localhost:5432/hpcm
 npm run db:setup        # or: npm run db:sample  (adds an example order)
 npm start               # open http://localhost:3000
-npm test                # runs the tests against the same database
+npm test                # makes a brand-new database, runs every test on it, then drops it
 ```
+
+The tests never touch `DATABASE_URL`. `npm test` (scripts/test-db.js) creates a database for the
+run (the Postgres login needs CREATEDB, or set `TEST_ADMIN_DATABASE_URL`), marks it as authorized
+for testing, and `test/guard.js` refuses any other database and replaces QuickBooks, email and
+map calls with refusals. Running `node --test` directly fails on purpose.
+
+Outside services are off unless the server is told: set `HPCM_OUTBOUND` (quickbooks, email, maps)
+and `HPCM_INSTANCE` (live, test). See docs/CONFIGURATION.md for every setting,
+docs/RECOVERY.md for backup and recovery, CHANGELOG.md for releases and
+docs/REMEDIATION.md for the review findings register.
 
 Settings (environment variables):
 
@@ -224,6 +234,8 @@ Settings (environment variables):
 | `QBO_ENVIRONMENT` | `sandbox` (test company, the default) or `production` (the real books). |
 | `QBO_WEBHOOK_TOKEN` | Optional: the Intuit app's webhook verifier token, to check webhooks are from QuickBooks. |
 | `QBO_REDIRECT_URI` | Optional: defaults to `https://www.hpcmcrm.net/qbo/callback` on Render. |
+| `HPCM_OUTBOUND` | What this server may contact: `quickbooks,email,maps` (or `all`). Unset = nothing. |
+| `HPCM_INSTANCE` | This deployment's name (`live`, `test`). A copied database won't send QuickBooks or email from a differently named server. |
 
 ## Putting it online (Render)
 
@@ -237,3 +249,4 @@ shared password). Everyone else is added on Admin > Users.
 
 Changes to the database after the first install live in `db/migrations/` and are applied
 once each, in order, by `npm run db:setup` (which runs on every start on Render).
+Each file runs in its own transaction, and only one server applies them at a time.

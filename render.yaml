@@ -33,6 +33,12 @@ services:
         sync: false
       - key: SMTP_PASS
         sync: false
+      # Outside-service switches (Phase 10.6, src/outbound.js). Without these the live site
+      # sends NOTHING to QuickBooks or email. Set them in Render BEFORE this code goes live.
+      - key: HPCM_OUTBOUND
+        value: quickbooks,email,maps
+      - key: HPCM_INSTANCE
+        value: live
 
   # Test copy of the site (Tyler 2026-11-17): its own empty database, no QuickBooks
   # and no email, with an orange TEST banner on every page.
@@ -57,6 +63,11 @@ services:
         value: TEST SITE
       - key: PUBLIC_URL
         value: https://hpcm-crm-test.onrender.com
+      # Test site: map look-ups only. Never QuickBooks or email, even on a copied live database.
+      - key: HPCM_OUTBOUND
+        value: maps
+      - key: HPCM_INSTANCE
+        value: test
 
 databases:
   - name: hpcm-test-db

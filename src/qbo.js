@@ -80,6 +80,8 @@ async function connection() {
 }
 
 async function tokenRequest(params) {
+  const off = await require('./outbound').blocked('quickbooks');
+  if (off) throw new QboError(off);
   const { clientId, clientSecret } = config();
   const res = await io.fetch(TOKEN_URL, {
     method: 'POST',
@@ -97,18 +99,30 @@ async function tokenRequest(params) {
 
 const expiry = (seconds) => new Date(Date.now() + Number(seconds || 3600) * 1000);
 
-async function saveTokens(t) {
-  await query(`UPDATE qbo_connection SET access_token = $1, access_expires_at = $2,
+async function saveTokens(t, db = { query }) {
+  await db.query(`UPDATE qbo_connection SET access_token = $1, access_expires_at = $2,
       refresh_token = $3, refresh_expires_at = $4, last_error = NULL WHERE id = 1`,
   [seal(t.access_token), expiry(t.expires_in), seal(t.refresh_token), expiry(t.x_refresh_token_expires_in || 8640000)]);
 }
 
 // A current access token, refreshed when it's about to run out (they last an hour).
+// Two servers (or two requests) refreshing at once would each spend the same refresh token,
+// and QuickBooks can reject the second. So the refresh holds a lock on the connection row,
+// and whoever waited re-reads it: if the other one already refreshed, that token is used.
 async function accessToken(conn, force = false) {
   if (!force && new Date(conn.access_expires_at) - Date.now() > 60 * 1000) return unseal(conn.access_token);
-  let t;
+  const off = await require('./outbound').blocked('quickbooks');
+  if (off) throw new QboError(off);
   try {
-    t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: unseal(conn.refresh_token) });
+    return await require('./db').tx(async (c) => {
+      const { rows: [cur] } = await c.query('SELECT * FROM qbo_connection WHERE id = 1 FOR UPDATE');
+      if (!cur) throw new QboError('QuickBooks isn\'t connected.');
+      const fresh = cur.access_expires_at && new Date(cur.access_expires_at) - Date.now() > 60 * 1000;
+      if (fresh && (!force || String(cur.access_token) !== String(conn.access_token))) return unseal(cur.access_token);
+      const t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: unseal(cur.refresh_token) });
+      await saveTokens(t, c);
+      return t.access_token;
+    });
   } catch (err) {
     if (err.body && err.body.error === 'invalid_grant') {
       await query("UPDATE qbo_connection SET last_error = 'QuickBooks needs to be connected again (the sign-in expired or was removed). An Admin can press Connect on Admin > QuickBooks.' WHERE id = 1");
@@ -118,8 +132,6 @@ async function accessToken(conn, force = false) {
     }
     throw err;
   }
-  await saveTokens(t);
-  return t.access_token;
 }
 
 // ---- API calls -----------------------------------------------------------------
@@ -135,6 +147,8 @@ const faultMessage = (body) => {
 
 // log = { entity, table, id, op } records the call in qbo_sync_log.
 async function api(method, path, body, log) {
+  const off = await require('./outbound').blocked('quickbooks');
+  if (off) throw new QboError(off);
   const conn = await connection();
   if (!conn) throw new QboError('QuickBooks is not connected.');
   // A job's create uses the job's own id, so asking twice (an answer lost on the way back)
@@ -190,7 +204,7 @@ function later(job) {
 const idleChain = () => chain;
 // Nothing queued is due and nothing is running (the tests wait on this).
 const idle = () => require('./qbo-queue').idle();
-const connected = async () => configured() && Boolean(await connection());
+const connected = async () => configured() && (await require('./outbound').allowed('quickbooks')) && Boolean(await connection());
 
 // ---- customers: CRM <-> QuickBooks --------------------------------------------------
 const cut = (v, n) => (v ? String(v).slice(0, n) : undefined);
@@ -1269,7 +1283,7 @@ async function handleWebhook(rawBody, signature) {
 function startChecks() {
   const Queue = require('./qbo-queue');
   Queue.start();
-  const tick = () => whenConnected(async () => {
+  const tick = () => require('./single').once('qbo-checks', () => whenConnected(async () => {
     await checkCustomers(); await checkEstimates(); await checkDeposits(); await checkInvoicesPaid();
     await Queue.reconcile().catch((err) => console.error('QuickBooks check:', err.message));
     await refreshCreditBalances().catch((err) => console.error('QuickBooks balances:', err.message));
@@ -1277,7 +1291,7 @@ function startChecks() {
     if (c && (!c.ar_checked_at || Date.now() - new Date(c.ar_checked_at) > 20 * 3600000)) {
       await syncArHistory().catch((err) => console.error('QuickBooks payment history:', err.message));
     }
-  }).catch(() => {});
+  })).catch(() => {});
   setTimeout(tick, 30 * 1000).unref();
   setInterval(tick, CHECK_EVERY_MS).unref();
 }
@@ -1286,5 +1300,5 @@ module.exports = {
   io, config, configured, redirectUri, connection, connected, later, idle, idleChain,
   productItem, customerChanged, orderCompleted, invoiceNeeded, newNumber, sendDeposit, voidInvoice, voidOrderInvoice, selectInvoices, refreshBalances, refreshCreditBalances, syncArHistory, pushDeposit, checkDeposits, checkInvoicesPaid, renumberOrder, invoiceStillOpen, pushCustomer, pushInvoice, pullCustomer, pullCustomerById,
   checkCustomers, checkEstimates, pullEstimate, pullEstimateById, pullEstimateByNumber, syncAllCustomers, connectUrl, finishConnect, disconnect, handleWebhook, startChecks,
-  QboError, API_BASE, poField, poStatus: () => poInfo, resetPoField: () => { poCache = null; },
+  QboError, API_BASE, accessToken, seal, poField, poStatus: () => poInfo, resetPoField: () => { poCache = null; },
 };

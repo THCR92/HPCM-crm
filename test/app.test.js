@@ -1,4 +1,5 @@
-// Integration tests. Need a database loaded with `npm run db:setup` (DATABASE_URL).
+// Integration tests. Run with `npm test` (scripts/test-db.js): a fresh database made for the run.
+const guard = require('./guard');
 const test = require('node:test');
 const assert = require('node:assert');
 const app = require('../src/server');
@@ -29,6 +30,7 @@ async function signIn(role, permissions) {
   return `hpcm_session=${sid}`;
 }
 test.before(async () => {
+  await guard.verify(query);
   server = app.listen(0);
   base = `http://localhost:${server.address().port}`;
   sessions.admin = await signIn('admin');
@@ -5128,4 +5130,22 @@ test('executive reports: periods and Denver days, revised and cancelled orders, 
   const gs = await E.goals(db);
   assert.ok(gs.some((x) => x.metric === 'revenue' && x.from === '2031-01-01' && Number(x.target) === 100000));
   await query("DELETE FROM goals WHERE period_start = '2031-01-01'");
+});
+
+test('outside services page: shows each service and lets an Admin claim a copied database', async () => {
+  const Outbound = require('../src/outbound');
+  const page = await (await fetch(`${base}/admin/outbound`)).text();
+  assert.match(page, /Outside services/);
+  assert.match(page, /QuickBooks/);
+  await query("INSERT INTO app_settings (key, value) VALUES ('outbound_instance', 'live') ON CONFLICT (key) DO UPDATE SET value = 'live'");
+  Outbound.forget();
+  const copied = await (await fetch(`${base}/admin/outbound`)).text();
+  assert.match(copied, /belongs to &quot;live&quot;|belongs to "live"/);
+  assert.match(copied, /Claim this database/);
+  const res = await fetch(`${base}/admin/outbound/claim`, { method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'sure=1' });
+  assert.match(decodeURIComponent(res.headers.get('location')), /now belongs to this site/);
+  Outbound.forget();
+  assert.strictEqual(await Outbound.blocked('quickbooks'), null);
+  assert.strictEqual((await query("SELECT value FROM app_settings WHERE key = 'outbound_claimed_by'")).rows[0].value.length > 0, true);
 });

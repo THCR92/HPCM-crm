@@ -14,6 +14,8 @@ const chargeFor = (miles) => (miles <= FREE_MILES ? BASE : Math.round((BASE + PE
 const cache = new Map();
 const io = {
   async getJson(url) {
+    const off = await require('./outbound').blocked('maps');
+    if (off) throw new Error(off);
     const res = await fetch(url, { headers: { 'User-Agent': 'HPCM-CRM/1.0' }, signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();

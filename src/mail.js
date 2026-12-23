@@ -73,6 +73,13 @@ async function sendsAs(email) {
 // asUser {name, email}: send from that person when Admin > Email allows it (see top).
 async function send({ to, cc, subject, text, kind = null, orderId = null, replyTo, attachments, signature = true, asUser }) {
   if (!configured() || !to) return false;
+  // This server isn't allowed to email anyone (src/outbound.js): logged, not sent.
+  const off = await require('./outbound').blocked('email');
+  if (off) {
+    await query('INSERT INTO email_log (to_address, subject, kind, order_id, ok, error) VALUES ($1, $2, $3, $4, false, $5)',
+      [String(to).slice(0, 500), subject, kind, orderId, off]).catch(() => {});
+    return false;
+  }
   let error = null;
   let note = null;
   const msg = { to, subject, text: signature ? text + SIGNATURE : text,

@@ -28,16 +28,23 @@ router.get('/admin', need('admin'), async (req, res) => {
     (SELECT count(*) FROM orders WHERE ordered_on >= current_date - 30)::int AS orders_30`);
   const mb = (b) => `${num(Number(b) / 1024 / 1024, 0)} MB`;
   const card = (href, title, text) => html`<a class="card admin-card" href="${href}"><h2>${title}</h2><p>${text}</p></a>`;
+  // QuickBooks or email set up here but switched off for this server: say so (Phase 10.6).
+  const Outbound = require('../outbound');
+  const offs = [];
+  if (require('../qbo').configured()) { const b = await Outbound.blocked('quickbooks', { query }); if (b) offs.push(b); }
+  if (mail.configured()) { const b = await Outbound.blocked('email', { query }); if (b) offs.push(b); }
   res.send(layout({
     title: 'Admin', active: '/admin',
     body: html`
     <h1>Admin</h1>
+    ${offs.map((b) => html`<p class="alert">${b} <a href="/admin/outbound">Outside services</a></p>`)}
     <div class="admin-grid">
       ${card('/users', 'Users and access', `${c.users} people can sign in. Add people, reset passwords, set what each can do.`)}
       ${card('/products', 'Prices and sales tax', `Change prices and flat widths. Sales tax for new quotes: ${num(c.tax, 3)}%.`)}
       ${card('/admin/products', 'Products', `${c.products} products. Add new ones, rename, change units, or remove.`)}
       ${card('/colors', 'Colors and finishes', `${c.colors} colors. Add colors, premiums and finishes.`)}
       ${card('/admin/screws', 'Screws and clips', 'Which screws and clips go with each panel and framing, and how many.')}
+      ${card('/admin/outbound', 'Outside services', 'What this server may contact: QuickBooks, email, maps.')}
       ${card('/admin/quickbooks', 'QuickBooks', 'Connect QuickBooks. Customers sync both ways; orders become invoices when Ready.')}
       ${card('/admin/email', 'Email', mail.configured() ? 'Email is set up. Send a test and see what the CRM has sent.'
     : 'Not set up yet. Customers get links you copy by hand.')}
@@ -64,6 +71,30 @@ router.post('/admin/settings/photos', need('admin'), async (req, res) => {
 // ---------------------------------------------------------------------------
 // Email: is it set up, send a test, and what went out lately
 // ---------------------------------------------------------------------------
+// Outside services (Phase 10.6): what this server may contact, and which deployment owns the database.
+router.get('/admin/outbound', need('admin'), async (req, res) => {
+  const Outbound = require('../outbound');
+  const s = await Outbound.status({ query });
+  const { rows: [by] } = await query("SELECT value FROM app_settings WHERE key = 'outbound_claimed_by'");
+  res.send(layout({ title: 'Outside services', active: '/admin', body: html`
+    <p><a href="/admin">← Admin</a></p><h1>Outside services</h1>
+    ${req.query.notice ? html`<p class="notice">${req.query.notice}</p>` : ''}${req.query.error ? html`<p class="alert">${req.query.error}</p>` : ''}
+    <p>This server is <strong>${s.instance || '(no name set)'}</strong>. This database belongs to <strong>${s.claim || '(nobody yet)'}</strong>${by ? html` (claimed by ${by.value})` : ''}.</p>
+    <table class="list"><thead><tr><th>Service</th><th>State</th></tr></thead><tbody>
+      ${s.channels.map((c) => html`<tr><td>${c.label}</td><td>${c.blocked ? html`<span class="warn-text">Off: ${c.blocked}</span>` : html`<span class="good">On</span>`}</td></tr>`)}
+    </tbody></table>
+    <p class="small muted">Set on the host (Render): HPCM_OUTBOUND (quickbooks, email, maps) and HPCM_INSTANCE (live or test). See docs/CONFIGURATION.md.</p>
+    ${s.instance && s.claim && s.claim !== s.instance ? html`<div class="card"><h2>Use this database on this site</h2>
+      <p>This database came from <strong>${s.claim}</strong> (a copy or a restore). Only claim it if this site is now the real one, for example after restoring the live database. Then QuickBooks and email work from here, and stop from "${s.claim}".</p>
+      <form method="post" action="/admin/outbound/claim"><label class="check"><input type="checkbox" name="sure" value="1" required> This site is now the real CRM for this database</label>
+        <button class="btn primary">Claim this database</button></form></div>` : ''}` }));
+});
+router.post('/admin/outbound/claim', need('admin'), async (req, res) => {
+  if (req.body.sure !== '1') return res.redirect('/admin/outbound?error=Tick the box first.');
+  try { await require('../outbound').takeOver({ query }, require('../auth').userName()); } catch (err) { return res.redirect(`/admin/outbound?error=${encodeURIComponent(err.message)}`); }
+  res.redirect('/admin/outbound?notice=This database now belongs to this site.');
+});
+
 router.get('/admin/email', need('admin'), async (req, res) => {
   const { rows } = await query(`SELECT sent_at, to_address, subject, ok, error FROM email_log ORDER BY sent_at DESC LIMIT 25`);
   const when = (t) => new Date(t).toLocaleString('en-US', { timeZone: 'America/Denver', dateStyle: 'medium', timeStyle: 'short' });

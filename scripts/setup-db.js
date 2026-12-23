@@ -32,12 +32,24 @@ async function migrate(client) {
 (async () => {
   const client = await pool.connect();
   try {
+    // One server at a time (Phase 10.6): during a deploy two copies of the app can start
+    // together; the second waits here until the first has finished, then finds nothing to do.
+    await client.query("SELECT pg_advisory_lock(hashtext('hpcm-migrations'))");
     const { rows } = await client.query(
       "SELECT 1 FROM information_schema.schemata WHERE schema_name = 'hpcm'");
     if (!rows.length) {
-      for (const file of ['schema.sql', 'price_list.sql']) {
-        console.log(`Running db/${file} ...`);
-        await client.query(sql(file));
+      // The first install is all or nothing, so a failure halfway can't leave a half-made schema.
+      await client.query('BEGIN');
+      try {
+        for (const file of ['schema.sql', 'price_list.sql']) {
+          console.log(`Running db/${file} ...`);
+          // These files carry their own BEGIN/COMMIT; here they run inside the one transaction.
+          await client.query(sql(file).replace(/^BEGIN;$/m, '').replace(/^COMMIT;$/m, ''));
+        }
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw new Error(`First install failed and was undone: ${err.message}`);
       }
     }
     await migrate(client);
@@ -47,6 +59,7 @@ async function migrate(client) {
     }
     console.log('Database is up to date.');
   } finally {
+    await client.query("SELECT pg_advisory_unlock(hashtext('hpcm-migrations'))").catch(() => {});
     client.release();
     await pool.end();
   }

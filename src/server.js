@@ -80,19 +80,20 @@ if (require.main === module) {
   });
   qbo.startChecks();
   // Job profit numbers for the reports are kept up to date in the background (Priority 8).
-  const profitTick = () => require('./routes/profit').refreshStale(300).catch((err) => console.error('profit refresh', err.message));
+  const { once } = require('./single');
+  const profitTick = () => once('profit', () => require('./routes/profit').refreshStale(300)).catch((err) => console.error('profit refresh', err.message));
   setTimeout(profitTick, 90 * 1000).unref();
   setInterval(profitTick, 60 * 60 * 1000).unref();
   // Optional Monday summary email to Admins (off unless exec_weekly_email = 'on').
-  setInterval(() => require('./routes/exec').weeklyTick().catch((err) => console.error('weekly summary', err.message)), 30 * 60 * 1000).unref();
+  setInterval(() => once('exec-weekly', () => require('./routes/exec').weeklyTick()).catch((err) => console.error('weekly summary', err.message)), 30 * 60 * 1000).unref();
   // Quotes a migration marked to get today's screw rules (Board & Batten, 2026-11-24).
-  setTimeout(() => require('./refigure').refigureMarked().catch((err) => console.error('Refigure:', err.message)), 5000).unref();
+  setTimeout(() => once('refigure', () => require('./refigure').refigureMarked()).catch((err) => console.error('Refigure:', err.message)), 5000).unref();
   // Orders from before revisions (Tyler 2026-12-22) get their Rev 1, recorded from how they are now.
-  setTimeout(() => require('./revisions').backfillAll().catch((err) => console.error('Revisions:', err.message)), 8000).unref();
+  setTimeout(() => once('backfill-revisions', () => require('./revisions').backfillAll()).catch((err) => console.error('Revisions:', err.message)), 8000).unref();
   // Coil reservations for orders already in production (Tyler 2026-12-22).
-  setTimeout(() => require('./reservations').backfillAll().catch((err) => console.error('Reservations:', err.message)), 12000).unref();
+  setTimeout(() => once('backfill-reservations', () => require('./reservations').backfillAll()).catch((err) => console.error('Reservations:', err.message)), 12000).unref();
   // Work orders for orders already in production (Tyler 2026-12-22).
-  setTimeout(() => require('./work-orders').backfillAll().catch((err) => console.error('Work orders:', err.message)), 16000).unref();
+  setTimeout(() => once('backfill-work-orders', () => require('./work-orders').backfillAll()).catch((err) => console.error('Work orders:', err.message)), 16000).unref();
 }
 
 module.exports = app;
