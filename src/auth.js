@@ -42,12 +42,15 @@ const PERMISSIONS = {
   schedule: 'Plan the production schedule: move firm jobs, apply suggestions, plan maintenance',
   receiving: 'Receive material against purchase orders',
   purchasing_admin: 'Set purchasing rules: approval amount, reorder settings, landed cost finalizing',
+  executive: 'See the executive dashboard: sales, money owed, inventory value, manufacturing and operator numbers, goals, the exception center',
+  bizdev: 'Business development: customer lists, follow-up tasks and contact history',
+  goals: 'Set goals and targets, and markets',
 };
 
 const ROLE_DEFAULTS = {
   admin: Object.keys(PERMISSIONS),
-  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality', 'costs', 'credit', 'purchasing', 'purchase_approve', 'receiving', 'schedule', 'dispatch', 'driver'],
-  sales: ['prices', 'quotes', 'approve', 'customers', 'drawings'],
+  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality', 'costs', 'credit', 'purchasing', 'purchase_approve', 'receiving', 'schedule', 'dispatch', 'driver', 'executive', 'bizdev'],
+  sales: ['prices', 'quotes', 'approve', 'customers', 'drawings', 'bizdev'],
   production: ['drawings', 'production', 'inventory', 'receiving', 'driver'],
 };
 

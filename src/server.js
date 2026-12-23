@@ -50,6 +50,7 @@ app.use('/', require('./routes/purchasing'));
 app.use('/', require('./routes/schedule'));
 app.use('/', require('./routes/profit'));
 app.use('/', require('./routes/dispatch'));
+app.use('/', require('./routes/exec'));
 
 app.use((req, res) => res.status(404).send('Page not found'));
 // eslint-disable-next-line no-unused-vars
@@ -82,6 +83,8 @@ if (require.main === module) {
   const profitTick = () => require('./routes/profit').refreshStale(300).catch((err) => console.error('profit refresh', err.message));
   setTimeout(profitTick, 90 * 1000).unref();
   setInterval(profitTick, 60 * 60 * 1000).unref();
+  // Optional Monday summary email to Admins (off unless exec_weekly_email = 'on').
+  setInterval(() => require('./routes/exec').weeklyTick().catch((err) => console.error('weekly summary', err.message)), 30 * 60 * 1000).unref();
   // Quotes a migration marked to get today's screw rules (Board & Batten, 2026-11-24).
   setTimeout(() => require('./refigure').refigureMarked().catch((err) => console.error('Refigure:', err.message)), 5000).unref();
   // Orders from before revisions (Tyler 2026-12-22) get their Rev 1, recorded from how they are now.

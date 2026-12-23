@@ -81,6 +81,7 @@ const NAV = [
   ['/schedule', 'Schedule', 'production|schedule|status'],
   ['/purchasing', 'Purchasing', 'purchasing|receiving|purchase_approve'],
   ['/dispatch', 'Dispatch', 'dispatch|driver'],
+  ['/exec', 'Executive', 'executive|bizdev'],
   ['/shop', 'Shop photos', 'production'],
   ['menu', 'Reports'],
   ['/admin', 'Admin', 'admin'],

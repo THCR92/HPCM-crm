@@ -4964,3 +4964,168 @@ test('dispatch: partial shipments, two orders on one truck, wrong bundles, relea
     qbo.invoiceNeeded = realInvoiceNeeded;
   }
 });
+
+test('executive reports: periods and Denver days, revised and cancelled orders, credits, tax, deposits, QuickBooks credits and refunds, related companies, weighted margins, missing costs, customer lists, follow-ups, exceptions, permissions', async () => {
+  const E = require('../src/exec');
+  const db = { query };
+  const where = (res) => decodeURIComponent(res.headers.get('location') || '');
+  const form = (path, body, cookie) => fetch(base + path, { method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(cookie ? { cookie } : {}) }, body: new URLSearchParams(body).toString() }).then(where);
+
+  // Periods: month end, year end, leap day, weeks start Monday, partial periods compare like with like.
+  let p = E.period('last_month', { today: '2031-03-31' });
+  assert.deepStrictEqual([p.from, p.to, p.prev.from, p.prev.to], ['2031-02-01', '2031-02-28', '2031-01-01', '2031-01-31']);
+  p = E.period('last_year', { today: '2032-01-01' });
+  assert.deepStrictEqual([p.from, p.to, p.prev.from], ['2031-01-01', '2031-12-31', '2030-01-01']);
+  p = E.period('mtd', { today: '2032-02-29' });
+  assert.deepStrictEqual([p.from, p.to, p.partial, p.prev.to, p.ly.from, p.ly.to], ['2032-02-01', '2032-02-29', true, '2032-01-29', '2031-02-01', '2031-02-28']);
+  p = E.period('last_week', { today: '2031-01-05' });
+  assert.deepStrictEqual([p.from, p.to], ['2030-12-23', '2030-12-29']);
+  p = E.period('custom', { from: '2031-01-01', to: '2031-01-31' });
+  assert.deepStrictEqual([p.from, p.to, p.prev.from, p.prev.to], ['2031-01-01', '2031-01-31', '2030-12-01', '2030-12-31']);
+
+  const cust = async (name, related = false) => (await query("INSERT INTO customers (display_name, related_company) VALUES ($1 || ' ' || gen_random_uuid(), $2) RETURNING customer_id", [name, related])).rows[0].customer_id;
+  const X = await cust('Exec outside'); const R = await cust('Exec related', true); const Y = await cust('Exec habits'); const Z = await cust('Exec once');
+  const pbr = await productId('PNL-PBR-26');
+  const ridge = await productId('TRM-RIDGE-26');
+  const make = async (c, pieces, extra = []) => {
+    const out = await (await post('/orders', { customer_id: c, job_name: 'Shop', need_by: '2031-03-01', accessories_checked: true, closures: 'none', auto_screws: false,
+      sections: [{ area: 'wall', items: [{ product_id: pbr, pieces, length_in: 120, unit_price: 5 }, ...extra] }] })).json();
+    assert.ok(out.order_id, JSON.stringify(out));
+    assert.match(await form(`/orders/${out.order_id}/status`, { status: 'confirmed' }), /^\/orders\/\d+$/);
+    return out.order_id;
+  };
+  const at = (id, col, ts) => query(`UPDATE orders SET ${col} = $2 WHERE order_id = $1`, [id, ts]);
+  const pre = async (id) => Number((await query('SELECT pre_tax_total FROM v_order_totals WHERE order_id = $1', [id])).rows[0].pre_tax_total);
+
+  // A: Jan 31 at 11:30 pm in Denver (Feb 1 in UTC) counts in January; then a change order raises it.
+  const A = await make(X, 10, [{ product_id: ridge, pieces: 2, unit_price: 40 }]);
+  const wo = (await query('SELECT count(*)::int AS n FROM work_orders WHERE order_id = $1', [A])).rows[0].n;
+  const ch = await changeOrder(A, { customer_id: X, job_name: 'Shop', need_by: '2031-03-01', accessories_checked: true, closures: 'none', auto_screws: false,
+    sections: [{ area: 'wall', items: [{ product_id: pbr, pieces: 14, length_in: 120, unit_price: 5 }, { product_id: ridge, pieces: 2, unit_price: 40 }] }] });
+  assert.ok(ch.approved, JSON.stringify(ch));
+  await at(A, 'approved_at', '2031-02-01T06:30:00Z');
+  // B: cancelled. C: completed with tax, a deposit and a credit. E: Feb 1 at 12:30 am Denver is February. F: Ready, partly delivered, not invoiced.
+  const B = await make(X, 3); await query("UPDATE orders SET status = 'cancelled' WHERE order_id = $1", [B]); await at(B, 'approved_at', '2031-01-12T18:00:00Z');
+  const C = await make(X, 20);
+  await query(`UPDATE orders SET status = 'completed', approved_at = '2031-01-15T18:00:00Z', completed_at = '2031-01-20T18:00:00Z', deposit_required_pct = 50, deposit_balance = 0, tax_rate = 0.05, tax_exempt = false,
+    deposit_paid_at = '2031-01-16T18:00:00Z' WHERE order_id = $1`, [C]);
+  await query("INSERT INTO order_costs (order_id, kind, amount, note, created_by) VALUES ($1, 'customer_credit', 50, 'Bent sheet', 'Test')", [C]);
+  const Eo = await make(X, 2); await at(Eo, 'approved_at', '2031-02-01T07:30:00Z');
+  const F = await make(X, 4); await query("UPDATE orders SET status = 'ready', approved_at = '2031-01-18T18:00:00Z', ready_at = '2031-01-25T18:00:00Z', qbo_invoice_id = NULL WHERE order_id = $1", [F]);
+  const G = await make(X, 6); await query("UPDATE orders SET status = 'completed', approved_at = '2031-01-05T18:00:00Z', completed_at = '2031-01-21T18:00:00Z' WHERE order_id = $1", [G]);
+  const Dr = await make(R, 8); await at(Dr, 'approved_at', '2031-01-10T18:00:00Z');
+
+  const jan = await E.sales(db, '2031-01-01', '2031-01-31', `c:${X}`);
+  // Totals match the records: one count per order, current totals after the change, before tax, no cancelled.
+  assert.strictEqual(jan.confirmed_n, 4, JSON.stringify(jan));
+  assert.strictEqual(jan.confirmed, Math.round(((await pre(A)) + (await pre(C)) + (await pre(F)) + (await pre(G))) * 100) / 100);
+  assert.ok((await pre(A)) >= 700, 'A counts at its changed total');
+  assert.strictEqual(wo, 2, 'panel and trim work orders; the order still counts once');
+  // Invoiced = completed orders before tax less credits; the Ready order isn't in it; deposits and tax aren't sales.
+  assert.strictEqual(jan.invoiced_n, 2);
+  assert.strictEqual(jan.invoiced, Math.round(((await pre(C)) - 50 + (await pre(G))) * 100) / 100);
+  const { rows: [gt] } = await query('SELECT grand_total, pre_tax_total FROM v_order_totals WHERE order_id = $1', [C]);
+  assert.ok(Number(gt.grand_total) > Number(gt.pre_tax_total), 'C has tax, left out of sales');
+  const feb = await E.sales(db, '2031-02-01', '2031-02-28', `c:${X}`);
+  assert.strictEqual(feb.confirmed_n, 1, 'Feb 1 12:30 am Denver is February');
+  const snap = await E.snapshot(db, `c:${X}`);
+  assert.ok(snap.unbilled_n >= 1);
+
+  // QuickBooks: invoices less credit memos and refunds; deposit invoices (-D) left out; payments by date.
+  const doc = async (kind, n, date, total) => query(`INSERT INTO ar_docs (kind, qbo_id, customer_id, doc_number, txn_date, due_date, total, balance, voided)
+    VALUES ($1, 'x' || gen_random_uuid(), $2, $3, $4, $4, $5, 0, false) RETURNING qbo_id`, [kind, X, n, date, total]).then((r) => r.rows[0].qbo_id);
+  const inv = await doc('invoice', 'HP-T1', '2031-01-20', 1050);
+  await doc('invoice', 'HP-T1-D', '2031-01-16', 500);
+  await doc('credit_memo', 'HP-T1-1', '2031-01-22', 100);
+  await doc('refund', 'R-T1', '2031-01-23', 20);
+  await query("INSERT INTO ar_payments (payment_id, qbo_invoice, paid_on, amount) VALUES ('p' || gen_random_uuid(), $1, '2031-01-25', 400)", [inv]);
+  const jq = await E.sales(db, '2031-01-01', '2031-01-31', `c:${X}`);
+  assert.strictEqual(jq.qbo_invoiced, 930);
+  assert.strictEqual(jq.qbo_payments, 400);
+
+  // Related companies: kept apart, and all business = outside + related.
+  const jr = await E.sales(db, '2031-01-01', '2031-01-31', `c:${R}`);
+  assert.strictEqual(jr.confirmed, await pre(Dr));
+  const [all, ext, rel] = await Promise.all(['all', 'external', 'related'].map((s) => E.sales(db, '2031-01-01', '2031-01-31', s)));
+  assert.strictEqual(Math.round((ext.confirmed + rel.confirmed) * 100), Math.round(all.confirmed * 100));
+  assert.ok(rel.confirmed >= jr.confirmed);
+  const rg = await E.related(db, '2031-01-01', '2031-01-31');
+  const g = Object.fromEntries(rg.groups.map((x) => [x.scope, x]));
+  assert.strictEqual(Math.round((g.external.confirmed + g.related.confirmed) * 100), Math.round(g.all.confirmed * 100));
+
+  // Weighted margin and missing costs, from the job cost numbers.
+  const pc = (id, data) => query('INSERT INTO profit_cache (order_id, stage, data) VALUES ($1, $2, $3) ON CONFLICT (order_id) DO UPDATE SET data = EXCLUDED.data', [id, 'test', data]);
+  await pc(C, { revenue: 1000, gp: 100, complete: true, est_revenue: 1000, est_gp: 200 });
+  await pc(G, { revenue: 100, gp: 90, complete: false, est_revenue: 100, est_gp: 40 });
+  await pc(F, { revenue: null, gp: null, complete: false });
+  await pc(A, { est_revenue: 500, est_gp: 100 });
+  const pr = await E.profit(db, '2031-01-01', '2031-01-31', `c:${X}`);
+  assert.strictEqual(pr.gp, 190);
+  assert.strictEqual(pr.margin, 17.3, 'weighted: 190 / 1100, not the average of 10% and 90%');
+  assert.strictEqual(pr.incomplete_n, 1);
+  assert.strictEqual(pr.est_gp, 340);
+  assert.strictEqual(pr.est_missing, 1, 'the Ready order has no estimate: counted as missing, not $0');
+
+  // Customer lists: the usual gap keeps a slow season off the inactive list.
+  for (const d of ['2031-01-01', '2031-03-01', '2031-04-15']) { const o = await make(Y, 3); await at(o, 'approved_at', `${d}T18:00:00Z`); }
+  const z1 = await make(Z, 3); await at(z1, 'approved_at', '2031-01-01T18:00:00Z');
+  let L = (await E.lists(db, { scope: `c:${Y}`, today: '2031-06-30' })).lists;
+  assert.strictEqual(L.lapsing.rows.length, 1);
+  assert.strictEqual(L.inactive_60.rows.length, 0, '76 days is within 1.5x their usual 52-day gap');
+  L = (await E.lists(db, { scope: `c:${Y}`, today: '2031-07-30' })).lists;
+  assert.strictEqual(L.inactive_60.rows.length, 1);
+  assert.strictEqual(L.inactive_90.rows.length, 1);
+  assert.strictEqual((await E.lists(db, { scope: `c:${Z}`, today: '2031-06-30' })).lists.first_no_reorder.rows.length, 1);
+  const st = (await E.customerStats(db, { scope: `c:${Y}`, today: '2031-06-30' }))[0];
+  assert.strictEqual(st.orders, 3); assert.strictEqual(st.avg_gap, 52);
+
+  // Follow-ups: set one, record what happened, it shows on the customer page. Nothing is sent.
+  assert.match(await form('/exec/follow-ups', { customer_id: Y, title: 'Check on spring work', due_on: '2031-07-01', back: '/exec/bizdev' }), /Follow-up set/);
+  const { rows: [fu] } = await query('SELECT * FROM follow_ups WHERE customer_id = $1', [Y]);
+  assert.strictEqual(fu.status, 'open');
+  await form(`/exec/follow-ups/${fu.task_id}/done`, { kind: 'call', outcome: 'Ordering in May', back: '/exec/bizdev' });
+  const { rows: acts } = await query('SELECT * FROM customer_activities WHERE customer_id = $1', [Y]);
+  assert.strictEqual(acts.length, 1); assert.strictEqual(acts[0].outcome, 'Ordering in May');
+  assert.match(await (await fetch(`${base}/customers/${Y}`)).text(), /Ordering in May/);
+
+  // Exceptions: stale QuickBooks shows once; resolving hides it; the same problem isn't listed twice.
+  const cl = await pool.connect();
+  try {
+    await cl.query('BEGIN');
+    await cl.query(`INSERT INTO qbo_connection (id, environment, realm_id, access_token, access_expires_at, refresh_token, ar_checked_at) VALUES (1, 'sandbox', 'r', 'a', now(), 'r', now() - interval '3 days')
+      ON CONFLICT (id) DO UPDATE SET ar_checked_at = now() - interval '3 days'`);
+    const cdb = { query: (...a) => cl.query(...a) };
+    let ex = await E.exceptions(cdb);
+    const stale = ex.filter((x) => x.kind === 'QuickBooks numbers are old');
+    assert.strictEqual(stale.length, 1);
+    assert.strictEqual(new Set(ex.map((x) => x.key)).size, ex.length, 'each problem once');
+    await E.actOnException(cdb, stale[0].key, 'resolved', { who: 'Test', note: 'Reconnected' });
+    ex = await E.exceptions(cdb);
+    assert.strictEqual(ex.find((x) => x.key === stale[0].key).action_row.status, 'resolved');
+  } finally { await cl.query('ROLLBACK'); cl.release(); }
+
+  // Pages load, downloads work, and permissions hold on the server.
+  const q = `period=custom&from=2031-01-01&to=2031-01-31&scope=c:${X}`;
+  for (const path of ['/exec', '/exec/sales', '/exec/bizdev', '/exec/markets', '/exec/related', '/exec/manufacturing', '/exec/inventory', '/exec/money', '/exec/goals', '/exec/exceptions', '/exec/definitions']) {
+    const res = await fetch(`${base}${path}?${q}`);
+    assert.strictEqual(res.status, 200, path);
+    assert.doesNotMatch(await res.text(), /undefined|NaN/, path);
+  }
+  const csv = await (await fetch(`${base}/exec/sales?${q}&csv=salesperson`)).text();
+  assert.match(csv, /^Salesperson/);
+  const sales = await signIn('sales'); const prod = await signIn('production');
+  const r1 = await fetch(`${base}/exec`, { headers: { cookie: sales }, redirect: 'manual' });
+  assert.strictEqual(r1.headers.get('location'), '/exec/bizdev');
+  assert.strictEqual((await fetch(`${base}/exec/bizdev`, { headers: { cookie: sales } })).status, 200);
+  assert.strictEqual((await fetch(`${base}/exec/money?csv=uninvoiced`, { headers: { cookie: sales }, redirect: 'manual' })).status, 403);
+  assert.strictEqual((await fetch(`${base}/exec/bizdev`, { headers: { cookie: prod }, redirect: 'manual' })).status, 403);
+  const bd = await (await fetch(`${base}/exec/bizdev`, { headers: { cookie: sales } })).text();
+  assert.doesNotMatch(bd, /Lifetime gross profit/, 'no profit without the costs permission');
+
+  // Goals: target, actual, forecast labelled.
+  assert.match(await form('/exec/goals', { metric: 'revenue', period_kind: 'year', period_start: '2031-05-05', target: '100000' }), /Goal saved/);
+  const gs = await E.goals(db);
+  assert.ok(gs.some((x) => x.metric === 'revenue' && x.from === '2031-01-01' && Number(x.target) === 100000));
+  await query("DELETE FROM goals WHERE period_start = '2031-01-01'");
+});

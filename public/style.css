@@ -657,3 +657,31 @@ img.thumb { height: 90px; margin: 2px; border-radius: 4px; }
 .drv-scan { font-size: 18px; padding: 8px; width: 100%; max-width: 320px; }
 .stat-row { display: flex; flex-wrap: wrap; }
 .stat-row .card { margin: 4px; flex: 1 1 200px; }
+
+/* ---- Executive pages (Priority 10) ---- */
+.exec-tabs { display: flex; flex-wrap: wrap; gap: .3rem; margin: 0 0 .8rem; }
+.exec-tabs a { padding: .3rem .7rem; border: 1px solid var(--border, #d0d5dd); border-radius: 999px; text-decoration: none; color: var(--brand); font-size: .9rem; background: #fff; }
+.exec-tabs a.on { background: var(--brand); color: #fff; border-color: var(--brand); }
+.kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: .7rem; margin: .5rem 0 1rem; }
+.kpi { background: #fff; border: 1px solid var(--border, #d0d5dd); border-left: 4px solid var(--brand); border-radius: 8px; padding: .6rem .8rem; }
+.kpi-label { font-size: .85rem; color: #475467; font-weight: 600; }
+.kpi-value { font-size: 1.5rem; font-weight: 700; color: var(--brand); margin: .15rem 0; }
+.kpi-cmp { color: #475467; }
+.src { font-size: .7rem; font-weight: 600; padding: 0 .35rem; border-radius: 4px; vertical-align: middle; }
+.src-crm { background: #e8edf7; color: var(--brand); }
+.src-quickbooks { background: #e6f4ea; color: #1e6b34; }
+.sev { display: inline-block; font-size: .75rem; font-weight: 700; padding: 0 .4rem; border-radius: 4px; text-transform: uppercase; }
+.sev-high { background: #fde8e7; color: #b42318; }
+.sev-medium { background: #fef4e6; color: #935f0a; }
+.sev-low { background: #eef0f3; color: #475467; }
+.bad-text { color: #b42318; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.grid2 .span2 { grid-column: span 2; }
+.chart svg { width: 100%; height: auto; max-width: 760px; }
+.defs dt { font-weight: 700; margin-top: .7rem; color: var(--brand); }
+.defs dd { margin: .2rem 0 0 0; max-width: 60rem; }
+.table-wrap { overflow-x: auto; margin-bottom: 1rem; }
+@media (max-width: 700px) { .grid2 { grid-template-columns: 1fr; } .grid2 .span2 { grid-column: auto; } }
+@media print { .exec-tabs, .topbar { display: none; } .kpi { break-inside: avoid; } .chart details { display: none; } }
+.exec-save { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-bottom: .4rem; }
+.exec-save input { width: 14rem; }
