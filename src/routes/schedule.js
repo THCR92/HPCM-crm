@@ -300,7 +300,7 @@ router.post('/schedule/work-orders/:id(\\d+)/time-estimate', gate(canPlan), sche
 router.post('/work-orders/:id(\\d+)/time', need('production'), schedAct(async (db, id, b) => {
   const action = String(b.action || '');
   await S.clock(db, id, action, { who: userName(), operator: String(b.operator || '').trim() || null, reason: b.reason || null, note: String(b.note || '').trim() || null });
-  return { notice: { start: 'Started.', pause: 'Paused.', down: 'Marked down.', operator: 'Operator changed.', finish: 'Finished: waiting for QC.' }[action] || 'Saved.' };
+  return { notice: { start: 'Started.', pause: 'Paused.', down: 'Marked down.', operator: 'Operator changed.', helper_on: 'Helper added.', helper_off: 'Helper left.', finish: 'Finished: waiting for QC.' }[action] || 'Saved.' };
 }));
 
 // The Schedule and time card on the work order page.
@@ -310,6 +310,7 @@ async function woSection(w) {
     WHERE work_order_id = $1 ORDER BY started_at DESC LIMIT 30`, [w.work_order_id]);
   const { rows: reasons } = await query('SELECT code, label FROM downtime_reasons ORDER BY sort, label');
   const worked = await S.workedMinutes({ query }, w.work_order_id);
+  const { rows: crew } = await query('SELECT * FROM work_order_crew WHERE work_order_id = $1 ORDER BY joined_at', [w.work_order_id]);
   const checks = await S.releaseChecks({ query }, w.work_order_id);
   const est = w.est_detail || null;
   const open = times.find((t) => !t.ended_at);
@@ -324,6 +325,7 @@ async function woSection(w) {
       <dt>Estimated time</dt><dd>${w.manual_minutes ? html`<strong>${hours(w.manual_minutes)}</strong> (typed in; worked out: ${hours(w.est_minutes)})` : est && est.minutes !== null ? html`<strong>${hours(w.est_minutes)}</strong>` : html`<span class="warn-text">Can't work it out yet</span>`}
         ${est ? html`<div class="small muted">${est.minutes !== null ? `Running ${hours(est.run)}, setup and changes ${hours(Object.values(est.fixed || {}).reduce((a, x) => a + x, 0))}${est.downtime_pct ? `, +${est.downtime_pct}% downtime` : ''}${est.efficiency_pct !== 100 ? `, at ${est.efficiency_pct}% efficiency` : ''}. ` : ''}${(est.missing || []).map((m) => `Line ${m.line_no}: ${m.why}. `).join('')}${est.unset && est.unset.length ? `Not set for this machine: ${est.unset.join(', ')}.` : ''}</div>` : ''}</dd>
       <dt>Actual time</dt><dd>${worked.run ? `${hours(worked.run)} running` : html`<span class="muted">none logged</span>`}${worked.paused ? ` · ${hours(worked.paused)} paused` : ''}${worked.down ? ` · ${hours(worked.down)} down` : ''}${open ? html` · <strong>${open.kind === 'run' ? 'Running now' : open.kind === 'paused' ? 'Paused now' : 'Down now'}</strong>` : ''}</dd>
+      ${crew.length ? html`<dt>Helpers</dt><dd>${crew.map((c, i) => html`${i ? ', ' : ''}${c.person} (${hm(c.joined_at)}${c.left_at ? ` to ${hm(c.left_at)}` : ', on it now'})`)}</dd>` : ''}
       <dt>Priority</dt><dd>${w.priority || 0}</dd>
     </dl>
     ${prod && w.status === 'in_progress' ? html`<div class="form-row wo-actions">
@@ -334,6 +336,10 @@ async function woSection(w) {
         <input name="note" placeholder="What happened"> <button class="btn">Down</button></form>
       <form method="post" action="${back}/time" class="inline"><input type="hidden" name="back" value="${back}"><input type="hidden" name="action" value="operator">
         <input name="operator" placeholder="Who's running it now" list="wo-staff" required> <button class="btn">Change operator</button></form>
+      <form method="post" action="${back}/time" class="inline"><input type="hidden" name="back" value="${back}"><input type="hidden" name="action" value="helper_on">
+        <input name="operator" placeholder="Helper's name" list="wo-staff" required> <button class="btn">Add a helper</button></form>
+      ${crew.filter((c) => !c.left_at).map((c) => html`<form method="post" action="${back}/time" class="inline"><input type="hidden" name="back" value="${back}"><input type="hidden" name="action" value="helper_off">
+        <input type="hidden" name="operator" value="${c.person}"><button class="btn small">${c.person} left</button></form>`)}
     </div>` : ''}
     ${canPlan() && WorkOrders.OPEN.includes(w.status) ? html`<details><summary>Change the time or priority</summary>
       <form method="post" action="/schedule/work-orders/${w.work_order_id}/time-estimate" class="form-row">

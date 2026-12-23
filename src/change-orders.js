@@ -328,6 +328,8 @@ async function approve(orderId, coId, who) {
     // Coil follows the approved revision: changed lines let go and reserve again (Tyler 2026-12-22).
     await require('./reservations').sync(db, orderId, who, `CO-${co.co_no} approved`);
     await require('./work-orders').sync(db, orderId, who);
+    // The cost estimate at the new revision is kept (the original stays as it was).
+    await require('./job-cost').snapshot(db, orderId, 'revision', who);
     return rev;
   };
   if (co.proposed) {

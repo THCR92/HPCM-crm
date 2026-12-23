@@ -41,6 +41,7 @@ router.get('/admin', need('admin'), async (req, res) => {
       ${card('/admin/quickbooks', 'QuickBooks', 'Connect QuickBooks. Customers sync both ways; orders become invoices when Ready.')}
       ${card('/admin/email', 'Email', mail.configured() ? 'Email is set up. Send a test and see what the CRM has sent.'
     : 'Not set up yet. Customers get links you copy by hand.')}
+      ${card('/cost-setup', 'Cost setup', 'Labor rates (wages), machine rates, overhead and profit alerts for job costing.')}
       ${card('/admin/suppliers', 'Suppliers', `${c.suppliers} suppliers. Edit contact details or remove.`)}
     </div>
     <p class="card muted small" style="margin-top:1rem">Storage: the database is using <strong>${mb(c.db_bytes)}</strong>,

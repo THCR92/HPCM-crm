@@ -235,6 +235,9 @@ async function snapshot(db, orderId) {
       est_cost = $2, est_margin_pct = $3, est_costed_at = now()
     FROM customers c WHERE c.customer_id = o.customer_id AND o.order_id = $1`,
   [orderId, est && est.lines.length ? est.cost : null, est ? est.margin_pct : null]);
+  // The full job cost estimate when the customer's order is taken, kept as it was (Priority 8).
+  const { rows: [had] } = await db.query("SELECT 1 FROM order_cost_snapshots WHERE order_id = $1 AND reason = 'ordered'", [orderId]);
+  if (!had) await require('./job-cost').snapshot(db, orderId, 'ordered', require('./auth').userName());
 }
 
 // An Admin or Manager lets one check through, with why, at the order's current total.

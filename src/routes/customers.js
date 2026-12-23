@@ -44,6 +44,7 @@ function customerForm(c, { action, error, premiums = {} }) {
         ${opt('delivery', c.default_fulfillment, 'Gets delivery')}
       </select></label>
     <label class="check"><input type="checkbox" name="tax_exempt" value="1" ${c.tax_exempt ? 'checked' : ''}> Tax exempt</label>
+    <label class="check"><input type="checkbox" name="related_company" value="1" ${c.related_company ? 'checked' : ''}> Related company (job profit reports keep these apart)</label>
     <label>Resale certificate #<input name="resale_cert_number" value="${v('resale_cert_number')}"></label>
     <label class="span2">Notes<textarea name="notes" rows="3">${v('notes')}</textarea></label>
     <div class="span2 actions"><button class="btn primary">Save customer</button></div>
@@ -57,6 +58,7 @@ function fromBody(body) {
   c.default_fulfillment = c.default_fulfillment === 'delivery' ? 'delivery' : 'pickup';
   c.payment_terms = c.payment_terms || 'Due on receipt';
   c.tax_exempt = body.tax_exempt === '1';
+  c.related_company = body.related_company === '1';
   // Their own percent (Tyler 2026-11-12): only those who set prices can change it.
   const pct = String(body.premium_pct ?? '').trim();
   c.premium_pct = pct === '' || !(Number(pct) > -100 && Number(pct) <= 500) ? null : Number(pct);
@@ -315,9 +317,9 @@ router.post('/', need('customers'), async (req, res) => {
   const c = fromBody(req.body);
   try {
     const { rows } = await query(`
-      INSERT INTO customers (${FIELDS.join(', ')}, tax_exempt, premium_pct)
-      VALUES (${FIELDS.map((_, i) => `$${i + 1}`).join(', ')}, $${FIELDS.length + 1}, $${FIELDS.length + 2})
-      RETURNING customer_id`, [...FIELDS.map((f) => c[f]), c.tax_exempt, c.set_premium ? c.premium_pct : null]);
+      INSERT INTO customers (${FIELDS.join(', ')}, tax_exempt, premium_pct, related_company)
+      VALUES (${FIELDS.map((_, i) => `$${i + 1}`).join(', ')}, $${FIELDS.length + 1}, $${FIELDS.length + 2}, $${FIELDS.length + 3})
+      RETURNING customer_id`, [...FIELDS.map((f) => c[f]), c.tax_exempt, c.set_premium ? c.premium_pct : null, c.related_company]);
     qbo.customerChanged(rows[0].customer_id);
     res.redirect(`/customers/${rows[0].customer_id}`);
   } catch (err) {
@@ -404,10 +406,10 @@ router.post('/:id(\\d+)', need('customers'), async (req, res) => {
     const { rows: [before] } = await query('SELECT email FROM customers WHERE customer_id = $1', [req.params.id]);
     await query(`
       UPDATE customers SET ${FIELDS.map((f, i) => `${f} = $${i + 1}`).join(', ')},
-             tax_exempt = $${FIELDS.length + 1},
+             tax_exempt = $${FIELDS.length + 1}, related_company = $${FIELDS.length + 5},
              premium_pct = CASE WHEN $${FIELDS.length + 3} THEN $${FIELDS.length + 4}::numeric ELSE premium_pct END
       WHERE customer_id = $${FIELDS.length + 2}`,
-    [...FIELDS.map((f) => c[f]), c.tax_exempt, req.params.id, c.set_premium, c.premium_pct]);
+    [...FIELDS.map((f) => c[f]), c.tax_exempt, req.params.id, c.set_premium, c.premium_pct, c.related_company]);
     // A new email reaches the customer's open quotes and orders that still had the old one
     // as their contact email (Tyler 2026-11-25: Lene Whitt's quote kept emailing the old one).
     if (before && before.email && c.email && before.email.toLowerCase() !== String(c.email).toLowerCase()) {

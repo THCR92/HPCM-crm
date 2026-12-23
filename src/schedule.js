@@ -413,6 +413,18 @@ async function clock(db, workOrderId, action, { who, operator = null, reason = n
     await db.query('UPDATE work_orders SET operator = $2 WHERE work_order_id = $1', [workOrderId, name]);
     if (open) await newTime(db, workOrderId, open.kind, name, { reason: open.reason_code, note: open.note });
     await event(db, workOrderId, 'operator', `Now ${name}`, who);
+  } else if (action === 'helper_on') {
+    const name = String(operator || '').trim();
+    if (!name) throw new ScheduleError('Enter who\'s helping.');
+    const { rows: [on] } = await db.query('SELECT 1 FROM work_order_crew WHERE work_order_id = $1 AND lower(person) = lower($2) AND left_at IS NULL', [workOrderId, name]);
+    if (on) throw new ScheduleError(`${name} is already on it.`);
+    await db.query('INSERT INTO work_order_crew (work_order_id, person, added_by) VALUES ($1, $2, $3)', [workOrderId, name, who]);
+    await event(db, workOrderId, 'crew', `${name} joined`, who);
+  } else if (action === 'helper_off') {
+    const name = String(operator || '').trim();
+    const { rowCount } = await db.query('UPDATE work_order_crew SET left_at = now() WHERE work_order_id = $1 AND lower(person) = lower($2) AND left_at IS NULL', [workOrderId, name]);
+    if (!rowCount) throw new ScheduleError(`${name || 'They'} isn't on it.`);
+    await event(db, workOrderId, 'crew', `${name} left`, who);
   } else if (action === 'finish') {
     return WorkOrders.finish(db, workOrderId, who, note);
   } else {
@@ -425,6 +437,8 @@ async function clock(db, workOrderId, action, { who, operator = null, reason = n
 async function onStart(db, workOrderId, operator) { await newTime(db, workOrderId, 'run', operator); }
 async function onStop(db, workOrderId) {
   await closeTime(db, workOrderId);
+  const { rows: [w] } = await db.query('SELECT status FROM work_orders WHERE work_order_id = $1', [workOrderId]);
+  if (w && !['in_progress', 'on_hold'].includes(w.status)) await db.query('UPDATE work_order_crew SET left_at = now() WHERE work_order_id = $1 AND left_at IS NULL', [workOrderId]);
   const m = await workedMinutes(db, workOrderId);
   await db.query('UPDATE work_orders SET actual_minutes = $2 WHERE work_order_id = $1', [workOrderId, m.run || null]);
 }

@@ -229,6 +229,14 @@ router.get('/work-orders/:id(\\d+)', async (req, res) => {
       <label>Scrap reason<select name="scrap_reason"><option value="">Pick if there's scrap…</option>${reasons.map((r) => html`<option value="${r.code}">${r.label}</option>`)}</select></label>
       <label>By<input name="operator" value="${w.operator || userName()}"></label>
       ${isManager() ? html`<label class="span2 run-confirm" hidden>OK a coil that doesn't match (Admin/Manager, recorded)<input name="override_reason" placeholder="Why this coil is OK"></label>` : ''}
+      <details class="span2 scrap-more"><summary>More about the scrap (optional)</summary><div class="grid2">
+        <label>Kind<select name="scrap_class"><option value="">Pick…</option><option value="unrecoverable">Unrecoverable scrap</option><option value="recyclable">Recyclable scrap</option>
+          <option value="remnant">Leftover we can use (remnant)</option><option value="supplier_claim">Bad from the supplier (claim)</option><option value="customer_billable">Customer pays for it</option></select></label>
+        <label>Scrap width (in)<input name="scrap_width_in" type="number" step="0.001" min="0" placeholder="whole coil width"></label>
+        <label>Scrap weight (lb)<input name="scrap_weight_lb" type="number" step="0.1" min="0"></label>
+        <label>Scrap sold for ($)<input name="scrap_recovery" type="number" step="0.01" min="0"></label>
+      </div></details>
+      ${await require('./profit').remakePick(w.order_id)}
       <label class="check span2"><input type="checkbox" name="use_reserved" value="1"> Cut into coil reserved for other orders</label>
       ${held.size ? html`<label class="check span2"><input type="checkbox" name="held_ok" value="1"> Cut a line on hold anyway (a change to it is waiting)</label>` : ''}
       <div class="span2 actions"><button class="btn primary">Log run</button></div>

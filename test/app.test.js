@@ -3826,7 +3826,7 @@ test('work orders: one per work center from the revision; runs, rejects, holds, 
   const { work_order_line_id: wl } = await one('SELECT work_order_line_id FROM work_order_lines WHERE order_item_id = $1', [item]);
   await form(`/work-orders/${wo.work_order_id}/lines/${wl}/reject`, { qty: 1, reason: 'paint', note: 'scratched' });
   let page = await (await fetch(`${base}/work-orders/${wo.work_order_id}`)).text();
-  assert.match(page, /Paint or finish damage/);
+  assert.match(page, /Paint defect or finish damage/);
   const WorkOrders = require('../src/work-orders');
   let [ln] = await WorkOrders.lines({ query }, wo.work_order_id);
   assert.deepStrictEqual([ln.made, Number(ln.rejected), ln.remaining], [6, 1, 5]);
@@ -4565,4 +4565,230 @@ test('production schedule: estimates, hours, holidays, DST, shared machines, con
   await query('DELETE FROM schedule_blocks WHERE work_center_id IN ($1, $2)', [A, B]);
   await query("UPDATE work_orders SET status = 'cancelled' WHERE work_center_id IN ($1, $2)", [A, B]);
   await query('UPDATE work_centers SET active = false WHERE work_center_id IN ($1, $2)', [A, B]);
+});
+
+test('job costing: estimate kept when ordered, several coils, partial and undone runs, scrap counted once, split labor, remnants, credits, tax, deposits, discounts, remakes, cancel, missing costs, final, reports', async () => {
+  const JC = require('../src/job-cost');
+  const { undoRun } = require('../src/production');
+  const { tx } = require('../src/db');
+  const form = (path, body, cookie) => fetch(base + path, { method: 'POST', body: new URLSearchParams(body), redirect: 'manual', headers: cookie ? { cookie } : {} });
+  const where = (res) => decodeURIComponent((res.headers.get('location') || '').replace(/\+/g, ' '));
+  const one = async (sql, params) => (await query(sql, params)).rows[0];
+  const n = Number;
+  const near = (a, b, msg) => assert.ok(Math.abs(n(a) - n(b)) < 0.011, `${msg}: ${a} vs ${b}`);
+  const db = { query };
+  const tag = Math.random().toString(36).slice(2, 8);
+  const keep = (await query("SELECT key, value FROM app_settings WHERE key IN ('packing_cost_per_order', 'delivery_cost_per_mile', 'cost_method', 'job_overhead_parts')")).rows;
+  const setting = (k, v) => query('INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value', [k, v]);
+  await setting('packing_cost_per_order', '');
+  await setting('cost_method', 'inventory');
+  await setting('job_overhead_parts', 'overhead');
+  const priorRates = (await one('SELECT count(*)::int AS n FROM labor_rates')).n;
+
+  const { rows: [col] } = await query(`INSERT INTO colors (name, finish) VALUES ('Cost ' || gen_random_uuid(), 'smooth') RETURNING color_id`);
+  const { gauge_id: g26 } = await one('SELECT gauge_id FROM gauges WHERE gauge = 26');
+  await query('INSERT INTO color_gauges (color_id, gauge_id) SELECT $1, gauge_id FROM gauges ON CONFLICT DO NOTHING', [col.color_id]).catch(() => {});
+  const pbr = await productId('PNL-PBR-26');
+  const { coil_width_in: width } = await one('SELECT pp.coil_width_in FROM products p JOIN panel_profiles pp USING (profile_id) WHERE p.product_id = $1', [pbr]);
+  const coil = async (t, lf, cost) => (await one(`INSERT INTO coils (coil_tag, color_id, gauge_id, width_in, initial_lf, current_lf, cost_per_lf, received_on)
+    VALUES ($1, $2, $3, $4, $5, $5, $6, current_date) RETURNING coil_id`, [`${t}-${tag}`, col.color_id, g26, width, lf, cost])).coil_id;
+  const coilA = await coil('CA', 300, 2);
+  const coilB = await coil('CB', 200, 3);
+  const { rows: [c] } = await query("INSERT INTO customers (display_name, customer_type) VALUES ('Cost ' || gen_random_uuid(), 'contractor') RETURNING customer_id");
+  const order = async (pieces = 10) => {
+    const out = await (await post('/orders', { customer_id: c.customer_id, job_name: 'Cost', need_by: '2027-03-30', fulfillment: 'pickup', sections: [
+      { area: 'wall', items: [{ product_id: pbr, color_id: col.color_id, pieces, length_in: 300, unit_price: 5 }] }] })).json();
+    assert.ok(out.ok, out.error);
+    return Number(out.redirect.split('/').pop());
+  };
+  const o1 = await order();
+  const item = (await one('SELECT order_item_id FROM order_items WHERE order_id = $1', [o1])).order_item_id;
+
+  // A quote: estimated cost, nothing saved yet. 10 x 25' = 250 LF + 2% waste = 255 LF at the
+  // coil on hand's average ($2 x 300 + $3 x 200) / 500 = $2.40 = $612.
+  let e = await JC.estimate(db, o1);
+  near(e.costs.material, 612, 'estimated coil');
+  near(e.revenue.net, 1250, 'sales');
+  assert.ok(!e.complete && e.missing.some((m) => /time estimate|labor rate|Packing/.test(m)), 'missing costs listed, not zero');
+  assert.strictEqual((await one("SELECT count(*)::int AS n FROM order_cost_snapshots WHERE order_id = $1", [o1])).n, 0);
+
+  // Ordered: the estimate is saved as it was.
+  let res = await form(`/orders/${o1}/status`, { status: 'confirmed', need_by: '2027-03-30' });
+  assert.ok(!/error/.test(where(res)), where(res));
+  const snap = await one("SELECT * FROM order_cost_snapshots WHERE order_id = $1 AND reason = 'ordered'", [o1]);
+  assert.ok(snap, 'estimate saved when ordered');
+  near(snap.data.costs.material, 612, 'saved estimate');
+  await assert.rejects(query("UPDATE order_cost_snapshots SET reason = 'x' WHERE snapshot_id = $1", [snap.snapshot_id]), /can't be changed|cannot|frozen/i);
+  // Replacement cost uses the supplier's price instead.
+  const sup = await one("INSERT INTO suppliers (name) VALUES ('Cost sup ' || gen_random_uuid()) RETURNING supplier_id");
+  await query(`INSERT INTO supplier_items (supplier_id, kind, description, color_id, gauge_id, width_in, uom, unit_cost, active)
+    VALUES ($1, 'coil', 'test coil', $2, $3, $4, 'lf', 2.80, true)`, [sup.supplier_id, col.color_id, g26, width]);
+  near((await JC.estimate(db, o1, { method: 'replacement' })).costs.material, 255 * 2.8, 'replacement cost');
+
+  // Rates: a shop rate, a person's own rate, and a machine with operating cost, setup and overhead.
+  const { rows: [wc] } = await query(`INSERT INTO work_centers (code, name, kind, uses_coil, machine_group, active, sort_order) VALUES ($1, $1, 'machine', true, $1, true, 999) RETURNING work_center_id`, [`JC${tag}`]);
+  const w1 = (await one("SELECT w.work_order_id FROM work_orders w JOIN work_centers c USING (work_center_id) WHERE order_id = $1 AND c.code = 'PANEL'", [o1])).work_order_id;
+  await query('UPDATE work_orders SET work_center_id = $2, manual_minutes = 120 WHERE work_order_id = $1', [w1, wc.work_center_id]);
+  await query("INSERT INTO labor_rates (per_hour, effective_from, note) VALUES (30, '2020-01-01', $1)", [`test ${tag}`]);
+  await query("INSERT INTO labor_rates (person, per_hour, effective_from) VALUES ($1, 40, '2020-01-01')", [`Op ${tag}`]);
+  await query("INSERT INTO machine_rates (work_center_id, effective_from, operating_per_hour, setup_cost, overhead_per_hour, energy_per_hour) VALUES ($1, '2020-01-01', 60, 15, 12, 5)", [wc.work_center_id]);
+  e = await JC.estimate(db, o1);
+  near(e.costs.labor, 60, '2 h x $30');
+  near(e.costs.machine, 135, '2 h x $60 + $15 setup');
+  near(e.costs.overhead, 24, 'only the overhead part switched on (energy is off)');
+
+  // A coil price change later doesn't change the saved estimate.
+  await query('UPDATE coils SET cost_per_lf = 4 WHERE coil_id = $1', [coilA]);
+  let p = await JC.profit(db, o1);
+  near(p.estimate.costs.material, 612, 'saved estimate kept');
+  assert.ok(p.live.costs.material > 612, 'today it would cost more');
+  await query('UPDATE coils SET cost_per_lf = 2 WHERE coil_id = $1', [coilA]);
+
+  // Partial production on coil A: 150 LF with 10 LF of scrap, logged on the run form.
+  const pieces = (k) => ({ order_item_id: item, coil_id: k, ft: '25', inch: '0' });
+  res = await form(`/orders/${o1}/runs`, { ...pieces(coilA), pieces: '5', lf_used: '150', scrap_lf: '10', scrap_reason: 'coil_change', scrap_class: 'recyclable',
+    scrap_recovery: '4.50', operator: `Op ${tag}` });
+  assert.ok(!/error/i.test(where(res)), where(res));
+  const r1 = await one('SELECT * FROM production_runs WHERE order_item_id = $1', [item]);
+  near(r1.unit_cost, 2, 'run keeps the coil cost');
+  assert.strictEqual(r1.scrap_class, 'recyclable');
+  let a = await JC.actual(db, o1);
+  assert.strictEqual(a.stage, 'provisional');
+  near(a.costs.material, 300, '150 LF x $2, scrap inside it');
+  near(a.scrap.cost, 20, 'scrap cost shown');
+  near(a.scrap.recovery, 4.5, 'scrap sold for, kept apart');
+  // A coil price change after the run doesn't change what the run cost.
+  await query('UPDATE coils SET cost_per_lf = 9 WHERE coil_id = $1', [coilA]);
+  near((await JC.actual(db, o1)).costs.material, 300, 'run cost frozen');
+  await query('UPDATE coils SET cost_per_lf = 2 WHERE coil_id = $1', [coilA]);
+
+  // The rest on coil B (another coil, another price), and a run that's undone.
+  await query('INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used) VALUES ($1, $2, 5, 300, 100)', [coilB, item]);
+  const extra = await one('INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used) VALUES ($1, $2, 1, 300, 25) RETURNING production_run_id', [coilB, item]);
+  near((await JC.actual(db, o1)).costs.material, 675, 'with the extra run');
+  await tx((t) => undoRun(t, extra.production_run_id));
+  a = await JC.actual(db, o1);
+  near(a.costs.material, 600, 'two coils at their own cost, undone run gone');
+
+  // A coil with no cost: listed as missing, not $0.
+  const coilC = await coil('CC', 100, null);
+  const nc = await one('INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used) VALUES ($1, $2, 1, 300, 25) RETURNING production_run_id', [coilC, item]);
+  a = await JC.actual(db, o1);
+  assert.ok(a.missing.some((m) => m.includes(`CC-${tag}`)), JSON.stringify(a.missing));
+  assert.ok(!a.complete);
+  await tx((t) => undoRun(t, nc.production_run_id));
+
+  // Labor: the operator on the clock 9:00-11:00 with a helper from 10:00. The operator was also on
+  // another job 10:00-11:00, so that hour is split: 1 h + 0.5 h at $40, helper 1 h at $30.
+  const o2 = await order(2);
+  await form(`/orders/${o2}/status`, { status: 'confirmed', need_by: '2027-03-30' });
+  const w2 = (await one('SELECT work_order_id FROM work_orders WHERE order_id = $1 ORDER BY seq LIMIT 1', [o2])).work_order_id;
+  const t0 = new Date('2026-12-01T16:00:00Z').getTime();
+  const at = (h) => new Date(t0 + h * 3600000);
+  await query("DELETE FROM work_order_time WHERE work_order_id IN ($1, $2)", [w1, w2]);
+  await query("INSERT INTO work_order_time (work_order_id, kind, started_at, ended_at, operator) VALUES ($1, 'run', $2, $3, $4)", [w1, at(0), at(2), `Op ${tag}`]);
+  await query("INSERT INTO work_order_time (work_order_id, kind, started_at, ended_at, operator) VALUES ($1, 'run', $2, $3, $4)", [w2, at(1), at(2), `Op ${tag}`]);
+  await query('INSERT INTO work_order_crew (work_order_id, person, joined_at, left_at) VALUES ($1, $2, $3, $4)', [w1, `Helper ${tag}`, at(1), at(3)]);
+  await query('UPDATE work_orders SET actual_start = $2 WHERE work_order_id = $1', [w1, at(0)]);
+  a = await JC.actual(db, o1);
+  near(a.costs.labor, 1.5 * 40 + 1 * 30, 'split labor, helper only while it ran');
+  near(a.costs.machine, 2 * 60 + 15, 'machine: running time + setup');
+  near(a.costs.overhead, 24, 'overhead apart');
+  assert.ok(a.people.some((x) => x.person === `Op ${tag}` && Math.abs(x.hours - 1.5) < 0.01), JSON.stringify(a.people));
+
+  // A remake: its coil goes to rework, not material.
+  res = await form(`/orders/${o1}/remakes`, { cause_code: 'operator_error', description: 'Two panels cut short', order_item_id: String(item), pieces: '2' });
+  const ncr = await one('SELECT * FROM nonconformances WHERE order_id = $1', [o1]);
+  assert.ok(ncr && ncr.status === 'open' && !ncr.responsibility, 'nobody named before review');
+  await query('INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used, ncr_id) VALUES ($1, $2, 2, 300, 50, $3)', [coilA, item, ncr.ncr_id]);
+  a = await JC.actual(db, o1);
+  near(a.costs.material, 600, 'remake not in material');
+  near(a.costs.rework, 100, '50 LF x $2 as rework');
+  res = await form(`/remakes/${ncr.ncr_id}/step`, { step: 'approve', responsibility: 'Cut list read wrong' });
+  assert.strictEqual((await one('SELECT status FROM nonconformances WHERE ncr_id = $1', [ncr.ncr_id])).status, 'approved');
+
+  // Sales: discount comes off, tax and deposits don't count, credits come off.
+  await query('UPDATE orders SET discount_pct = NULL, discount_amount = 50, deposit_amount = 300 WHERE order_id = $1', [o1]);
+  const tot = await one('SELECT * FROM v_order_totals WHERE order_id = $1', [o1]);
+  let rev = await JC.revenue(db, o1);
+  near(rev.net, n(tot.pre_tax_total), 'sales before tax');
+  assert.ok(n(tot.tax_amount) === 0 || rev.net < n(tot.grand_total), 'tax left out');
+  near(rev.net, 1200, '1250 - 50 discount, deposit not added');
+  await form(`/orders/${o1}/costs`, { kind: 'customer_credit', amount: '25', note: 'Scratched sheet' });
+  const on = (await one('SELECT order_number FROM orders WHERE order_id = $1', [o1])).order_number;
+  const tr = n(tot.tax_exempt ? 0 : tot.tax_rate);
+  await query("INSERT INTO ar_docs (kind, qbo_id, customer_id, doc_number, total, voided, txn_date) VALUES ('credit_memo', $1, $2, $3, $4, false, current_date)", [`cm-${tag}`, c.customer_id, `${on}-C`, 21 * (1 + tr)]);
+  rev = await JC.revenue(db, o1);
+  near(rev.net, 1200 - 25 - 21, 'credits come off sales, credit memo less its tax');
+  // Supplier credit comes off material; delivery cost entered counts.
+  await form(`/orders/${o1}/costs`, { kind: 'supplier_credit', amount: '10' });
+  await form(`/orders/${o1}/costs`, { kind: 'delivery', amount: '40' });
+  a = await JC.actual(db, o1);
+  near(a.costs.material, 590, 'supplier credit');
+  near(a.costs.delivery, 40, 'truck cost');
+
+  // Remnant: leftover pieces sold from stock cost nothing (the first job paid for them).
+  const fg = await one('INSERT INTO finished_goods (product_id, color_id, length_in, qty_on_hand, is_remnant) VALUES ($1, $2, 120, 3, true) RETURNING finished_good_id', [pbr, col.color_id]);
+  const o3 = await order(3);
+  const item3 = (await one('SELECT order_item_id FROM order_items WHERE order_id = $1', [o3])).order_item_id;
+  await query("INSERT INTO finished_goods_transactions (finished_good_id, txn_type, qty_delta, order_item_id) VALUES ($1, 'sell', -3, $2)", [fg.finished_good_id, item3]);
+  const a3 = await JC.actual(db, o3);
+  near(a3.lines[0].material, 0, 'remnant at no cost');
+  assert.ok(a3.notes.some((x) => /leftover/.test(x)));
+
+  // Cancelled: no sales.
+  await query("UPDATE orders SET status = 'cancelled' WHERE order_id = $1", [o3]);
+  near((await JC.revenue(db, o3)).net, 0, 'cancelled order has no sales');
+
+  // Made final: only once completed; costs then stay put even if rates change.
+  await assert.rejects(tx((t) => JC.finalize(t, o1, 'T', '')), /completed/);
+  await query("UPDATE orders SET status = 'completed', completed_at = now() WHERE order_id = $1", [o1]);
+  await query('UPDATE order_items SET done_at = now() WHERE order_id = $1', [o1]);
+  res = await form(`/orders/${o1}/cost-final`, { note: '' });
+  a = await JC.actual(db, o1);
+  if (!a.complete || a.provisional) {
+    assert.match(where(res), /Say why/);
+    res = await form(`/orders/${o1}/cost-final`, { note: 'Packing cost not set yet' });
+  }
+  assert.match(where(res), /final/);
+  const finalTotal = (await JC.profit(db, o1)).actual.total;
+  await query("UPDATE labor_rates SET per_hour = 99 WHERE person = $1", [`Op ${tag}`]);
+  near((await JC.profit(db, o1)).actual.total, finalTotal, 'final job cost unchanged by later rate changes');
+  await assert.rejects(query("UPDATE order_cost_snapshots SET data = '{}' WHERE order_id = $1 AND reason = 'finalized'", [o1]));
+
+  // Order page, reports, export, alerts, setup; costs hidden without permission.
+  res = await fetch(`${base}/orders/${o1}`);
+  let page = await res.text();
+  assert.match(page, /Job cost and profit/);
+  assert.match(page, /Final/);
+  const salesCookie = await signIn('sales');
+  page = await (await fetch(`${base}/orders/${o1}`, { headers: { cookie: salesCookie } })).text();
+  assert.doesNotMatch(page, /Job cost and profit/);
+  assert.strictEqual((await fetch(`${base}/reports/profit`, { headers: { cookie: salesCookie }, redirect: 'manual' })).status >= 300, true);
+  const mgr = await signIn('manager');
+  assert.strictEqual((await fetch(`${base}/cost-setup`, { headers: { cookie: mgr }, redirect: 'manual' })).status >= 300, true, 'wages: Admin only');
+  assert.strictEqual((await fetch(`${base}/cost-setup`)).status, 200);
+  const today = new Date().toISOString().slice(0, 10);
+  for (const g of ['customer', 'order', 'customer_type', 'product', 'family', 'profile', 'gauge', 'color', 'supplier', 'machine', 'work_center', 'market', 'fulfillment', 'department', 'related', 'salesperson', 'dealer']) {
+    res = await fetch(`${base}/reports/profit?group=${g}&from=${today}&to=${today}`);
+    assert.strictEqual(res.status, 200, g);
+  }
+  const csv = await (await fetch(`${base}/reports/profit?group=customer&from=${today}&to=${today}&csv=1`)).text();
+  assert.match(csv, /"Total"|"All"/);
+  const cached = await one('SELECT data FROM profit_cache WHERE order_id = $1', [o1]);
+  near(cached.data.revenue, 1154, 'report uses net sales');
+  const lines = await one('SELECT sum(revenue) AS r, sum(cost) AS c FROM profit_cache_lines WHERE order_id = $1', [o1]);
+  near(lines.r, cached.data.revenue, 'lines add up to the order');
+  near(lines.c, cached.data.total, 'line costs add up to the order');
+  assert.strictEqual((await fetch(`${base}/reports/profit-alerts`)).status, 200);
+  assert.strictEqual((await fetch(`${base}/remakes`)).status, 200);
+  assert.strictEqual((await fetch(`${base}/remakes/${ncr.ncr_id}`)).status, 200);
+  assert.strictEqual((await fetch(`${base}/reports/profit/how`)).status, 200);
+
+  // Clean up shared settings and rates.
+  await query('DELETE FROM labor_rates WHERE note = $1 OR person = $2', [`test ${tag}`, `Op ${tag}`]);
+  assert.strictEqual((await one('SELECT count(*)::int AS n FROM labor_rates')).n, priorRates);
+  await query('UPDATE work_centers SET active = false WHERE work_center_id = $1', [wc.work_center_id]);
+  await query('UPDATE supplier_items SET active = false WHERE supplier_id = $1', [sup.supplier_id]);
+  for (const k of keep) await setting(k.key, k.value);
 });

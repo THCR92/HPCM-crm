@@ -1591,6 +1591,7 @@ router.get('/:id(\\d+)', async (req, res) => {
     ${await require('./controls').orderSection(o)}
     ${await require('./work-orders').orderSection(o)}
     ${await require('./schedule').orderSection(o)}
+    ${await require('./profit').orderSection(o)}
     ${production}
     ${await historySection(o)}`,
     scripts: ['/production.js', '/attachments.js', '/photos.js', '/vendor/pdfjs/pdf.min.js', '/line-pdfs.js'],
@@ -2194,6 +2195,14 @@ async function productionSection(o, req) {
       <label>By<input name="operator" value="${userName()}"></label>
       ${canApproveChange() ? html`<label class="span2 run-confirm" hidden>OK a coil that doesn't match (Admin/Manager, recorded)<input name="override_reason" placeholder="Why this coil is OK"></label>` : ''}
       <label>Scrap reason<select name="scrap_reason"><option value="">Pick if there's scrap…</option>${(await query('SELECT code, label FROM scrap_reasons WHERE active ORDER BY sort_order')).rows.map((r) => html`<option value="${r.code}">${r.label}</option>`)}</select></label>
+      <details class="span2 scrap-more"><summary>More about the scrap (optional)</summary><div class="grid2">
+        <label>Kind<select name="scrap_class"><option value="">Pick…</option><option value="unrecoverable">Unrecoverable scrap</option><option value="recyclable">Recyclable scrap</option>
+          <option value="remnant">Leftover we can use (remnant)</option><option value="supplier_claim">Bad from the supplier (claim)</option><option value="customer_billable">Customer pays for it</option></select></label>
+        <label>Scrap width (in)<input name="scrap_width_in" type="number" step="0.001" min="0" placeholder="whole coil width"></label>
+        <label>Scrap weight (lb)<input name="scrap_weight_lb" type="number" step="0.1" min="0"></label>
+        <label>Scrap sold for ($)<input name="scrap_recovery" type="number" step="0.01" min="0"></label>
+      </div></details>
+      ${await require('./profit').remakePick(o.order_id)}
       <label class="check span2"><input type="checkbox" name="use_reserved" value="1"> Cut into coil reserved for other orders (they reserve from other coils)</label>
       ${o.held && o.held.size ? html`<label class="check span2"><input type="checkbox" name="held_ok" value="1"> Cut a line on hold anyway (a change to it is waiting)</label>` : ''}
       <div class="span2 actions"><button class="btn primary">Log run</button></div>
@@ -2325,11 +2334,16 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
           problems, reason: String(b.override_reason).trim(), who: userName() })).override_id;
       }
       const scrapReason = scrap > 0 && b.scrap_reason ? String(b.scrap_reason) : null;
+      const posNum = (v) => (v === undefined || v === '' || !(Number(v) >= 0) ? null : Number(v));
+      const scrapClass = scrap > 0 && ['unrecoverable', 'recyclable', 'remnant', 'supplier_claim', 'customer_billable'].includes(b.scrap_class) ? b.scrap_class : null;
+      const ncrId = b.ncr_id ? (await db.query("SELECT ncr_id FROM nonconformances WHERE ncr_id = $1 AND order_id = $2 AND status IN ('open', 'approved')", [Number(b.ncr_id), orderId])).rows.map((x) => x.ncr_id)[0] || null : null;
       await db.query(`
-        INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used, scrap_lf, operator, work_order_id, scrap_reason, override_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, (SELECT code FROM scrap_reasons WHERE code = $9), $10)`,
+        INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used, scrap_lf, operator, work_order_id, scrap_reason, override_id,
+          scrap_class, scrap_width_in, scrap_weight_lb, scrap_recovery, ncr_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, (SELECT code FROM scrap_reasons WHERE code = $9), $10, $11, $12, $13, $14, $15)`,
       [coil.coil_id, line.order_item_id, pieces, len, Math.round(used * 10) / 10, scrap,
-        (b.operator || '').trim() || null, wo ? wo.work_order_id : null, scrapReason, overrideId]);
+        (b.operator || '').trim() || null, wo ? wo.work_order_id : null, scrapReason, overrideId,
+        scrapClass, scrap > 0 ? posNum(b.scrap_width_in) : null, scrap > 0 ? posNum(b.scrap_weight_lb) : null, scrap > 0 ? posNum(b.scrap_recovery) : null, ncrId]);
       await OrderStatus.startWork(db, orderId);
       if (wo) {
         await db.query(`UPDATE work_orders SET status = CASE WHEN status = 'planned' THEN 'in_progress' ELSE status END,

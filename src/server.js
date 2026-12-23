@@ -48,6 +48,7 @@ app.use('/', require('./routes/shop'));
 app.use('/', require('./routes/work-orders'));
 app.use('/', require('./routes/purchasing'));
 app.use('/', require('./routes/schedule'));
+app.use('/', require('./routes/profit'));
 
 app.use((req, res) => res.status(404).send('Page not found'));
 // eslint-disable-next-line no-unused-vars
@@ -76,6 +77,10 @@ if (require.main === module) {
       `Error: ${String(err && (err.stack || err.message) || err).slice(0, 1500)}`]).finally(done);
   });
   qbo.startChecks();
+  // Job profit numbers for the reports are kept up to date in the background (Priority 8).
+  const profitTick = () => require('./routes/profit').refreshStale(300).catch((err) => console.error('profit refresh', err.message));
+  setTimeout(profitTick, 90 * 1000).unref();
+  setInterval(profitTick, 60 * 60 * 1000).unref();
   // Quotes a migration marked to get today's screw rules (Board & Batten, 2026-11-24).
   setTimeout(() => require('./refigure').refigureMarked().catch((err) => console.error('Refigure:', err.message)), 5000).unref();
   // Orders from before revisions (Tyler 2026-12-22) get their Rev 1, recorded from how they are now.

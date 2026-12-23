@@ -87,6 +87,8 @@ const NAV = [
 // The Reports dropdown: reports and inventory.
 const MENU = [
   ['/reports', 'Reports', 'reports'],
+  ['/reports/profit', 'Job profit', 'costs'],
+  ['/remakes', 'Remakes', 'costs|production'],
   ['/coils', 'Coils'],
   ['/flat-sheets', 'Flat sheets'],
   ['/stock', 'Finished stock'],
