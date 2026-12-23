@@ -33,6 +33,11 @@ async function startWork(db, orderId) {
     throw new StatusError('Work starts once the quote is Ordered.');
   }
   await gate(db, orderId, 'produce');
+  if (o.status === 'confirmed') {
+    // The first release to the shop: a change waiting for approval has to be settled first.
+    const { rows: [co] } = await db.query("SELECT co_no FROM change_orders WHERE order_id = $1 AND status = 'open' LIMIT 1", [orderId]);
+    if (co) throw new StatusError(`Change order CO-${co.co_no} is waiting for approval. Approve or withdraw it before production starts.`);
+  }
   if (o.status === 'confirmed') await db.query("UPDATE orders SET status = 'in_production' WHERE order_id = $1", [orderId]);
   return o;
 }
@@ -66,6 +71,7 @@ async function finishChecks(db, orderId, who = 'CRM', { tickAll = false } = {}) 
   for (const w of wos) {
     await db.query(`UPDATE work_orders SET status = 'done', actual_finish = COALESCE(actual_finish, now()), qc_by = $2, qc_at = now(),
       qc_note = 'Every line ticked Done (no QC step)' WHERE work_order_id = $1 AND status = 'planned'`, [w.work_order_id, who]);
+    await require('./schedule').clearFuture(db, w.work_order_id, who, 'Every line ticked Done');
     await WorkOrders.event(db, w.work_order_id, 'done', 'Every line ticked Done', who);
   }
   await gate(db, orderId, 'produce');

@@ -144,6 +144,8 @@ router.get('/work-orders/:id(\\d+)', async (req, res) => {
       ${w.qc_at ? html`<dt>QC</dt><dd>Passed by ${w.qc_by}, ${dt(w.qc_at)}${w.qc_note ? ` · ${w.qc_note}` : ''}</dd>` : w.qc_note ? html`<dt>QC</dt><dd class="warn-text">Failed: ${w.qc_note}</dd>` : ''}
     </dl></div>
 
+    ${await require('./schedule').woSection(w)}
+
     ${prod && open ? html`<details class="card no-print"><summary><strong>Plan and assign</strong></summary>
       <form method="post" action="${back}/plan" class="form-grid" style="margin-top:.8rem">
         <label>Machine<input name="machine" value="${w.machine || ''}"></label>
@@ -155,7 +157,7 @@ router.get('/work-orders/:id(\\d+)', async (req, res) => {
       </form></details>` : ''}
 
     ${open && (prod || can('quality') || isManager()) ? html`<div class="form-row no-print wo-actions">
-      ${prod && w.status === 'planned' ? html`<form method="post" action="${back}/start" class="inline"><button class="btn primary">Start</button></form>` : ''}
+      ${prod && w.status === 'planned' ? html`<form method="post" action="${back}/start" class="inline"><input name="operator" placeholder="Operator" list="wo-staff" value="${w.operator || ''}"> <button class="btn primary">Start</button></form>` : ''}
       ${prod && ['planned', 'in_progress'].includes(w.status) ? html`<form method="post" action="${back}/finish" class="inline"
           onsubmit="${lines.some((l) => l.remaining > 0) ? "const w = prompt('Some lines still have pieces to make. Why is it finished short?'); if (!w) return false; this.note.value = w;" : ''}">
           <input type="hidden" name="note"><button class="btn">Finished: send to QC</button></form>` : ''}
@@ -275,7 +277,7 @@ const act = (fn) => async (req, res) => {
     const to = await tx((db) => fn(db, id, req.body || {}, req));
     res.redirect(`/work-orders/${typeof to === 'number' ? to : id}`);
   } catch (err) {
-    if (!(err instanceof WorkOrderError) && !(err instanceof require('../order-status').StatusError) && err.code !== 'P0001') throw err;
+    if (!(err instanceof WorkOrderError) && !(err instanceof require('../order-status').StatusError) && !(err instanceof require('../schedule').ScheduleError) && err.code !== 'P0001') throw err;
     res.redirect(`/work-orders/${id}?error=${encodeURIComponent(err.message)}`);
   }
 };
@@ -295,7 +297,7 @@ router.post('/work-orders/:id(\\d+)/plan', need('production'), act(async (db, id
     [id, next.machine, next.tooling, next.operator, next.planned_start, next.planned_finish]);
   await WorkOrders.event(db, id, 'planned', changed.map((k) => `${k.replace('_', ' ')}: ${next[k] || 'blank'}`).join(', '), userName());
 }));
-router.post('/work-orders/:id(\\d+)/start', need('production'), act((db, id) => WorkOrders.start(db, id, userName())));
+router.post('/work-orders/:id(\\d+)/start', need('production'), act((db, id, b) => WorkOrders.start(db, id, userName(), { operator: b.operator })));
 router.post('/work-orders/:id(\\d+)/hold', need('production'), act((db, id, b) => WorkOrders.hold(db, id, userName(), b.reason)));
 router.post('/work-orders/:id(\\d+)/release', need('production'), act((db, id) => WorkOrders.release(db, id, userName())));
 router.post('/work-orders/:id(\\d+)/finish', need('production'), act((db, id, b) => WorkOrders.finish(db, id, userName(), b.note)));

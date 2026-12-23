@@ -78,6 +78,7 @@ const NAV = [
   ['/colors', 'Colors'],
   ['/board', 'Shop board'],
   ['/work-orders', 'Work orders'],
+  ['/schedule', 'Schedule', 'production|schedule|status'],
   ['/purchasing', 'Purchasing', 'purchasing|receiving|purchase_approve'],
   ['/shop', 'Shop photos', 'production'],
   ['menu', 'Reports'],

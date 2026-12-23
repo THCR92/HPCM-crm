@@ -47,6 +47,7 @@ app.use('/', require('./routes/controls').router);
 app.use('/', require('./routes/shop'));
 app.use('/', require('./routes/work-orders'));
 app.use('/', require('./routes/purchasing'));
+app.use('/', require('./routes/schedule'));
 
 app.use((req, res) => res.status(404).send('Page not found'));
 // eslint-disable-next-line no-unused-vars

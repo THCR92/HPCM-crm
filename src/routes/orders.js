@@ -1590,6 +1590,7 @@ router.get('/:id(\\d+)', async (req, res) => {
     ${material}
     ${await require('./controls').orderSection(o)}
     ${await require('./work-orders').orderSection(o)}
+    ${await require('./schedule').orderSection(o)}
     ${production}
     ${await historySection(o)}`,
     scripts: ['/production.js', '/attachments.js', '/photos.js', '/vendor/pdfjs/pdf.min.js', '/line-pdfs.js'],

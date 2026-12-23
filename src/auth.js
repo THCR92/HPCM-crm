@@ -36,13 +36,14 @@ const PERMISSIONS = {
   credit: 'Set credit limits, holds, deposits and pricing agreements, and approve credit or margin exceptions',
   purchasing: 'Write purchase orders, edit supplier details and supplier prices, send POs to suppliers',
   purchase_approve: 'Approve purchase orders over the approval amount, and release quarantined material',
+  schedule: 'Plan the production schedule: move firm jobs, apply suggestions, plan maintenance',
   receiving: 'Receive material against purchase orders',
   purchasing_admin: 'Set purchasing rules: approval amount, reorder settings, landed cost finalizing',
 };
 
 const ROLE_DEFAULTS = {
   admin: Object.keys(PERMISSIONS),
-  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality', 'costs', 'credit', 'purchasing', 'purchase_approve', 'receiving'],
+  manager: ['prices', 'quotes', 'approve', 'status', 'customers', 'drawings', 'production', 'inventory', 'screws', 'reports', 'portal', 'quality', 'costs', 'credit', 'purchasing', 'purchase_approve', 'receiving', 'schedule'],
   sales: ['prices', 'quotes', 'approve', 'customers', 'drawings'],
   production: ['drawings', 'production', 'inventory', 'receiving'],
 };

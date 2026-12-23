@@ -56,11 +56,14 @@ async function sync(db, orderId, who = 'CRM') {
   if (['cancelled', 'quote'].includes(o.status)) {
     for (const w of wos.filter((x) => OPEN.includes(x.status))) {
       await db.query("UPDATE work_orders SET status = 'cancelled' WHERE work_order_id = $1", [w.work_order_id]);
+      await require('./schedule').onStop(db, w.work_order_id);
+      await require('./schedule').clearFuture(db, w.work_order_id, who, o.status === 'cancelled' ? 'Order cancelled' : 'Order sent back to a quote');
       await event(db, w.work_order_id, 'cancelled', o.status === 'cancelled' ? 'Order cancelled' : 'Order sent back to a quote', who);
     }
     return;
   }
-  if (!ACTIVE_ORDER.includes(o.status)) return;   // completed / invoiced: leave them as they are
+  if (!ACTIVE_ORDER.includes(o.status)) return;
+  await db.query("UPDATE work_orders SET est_at = NULL WHERE order_id = $1 AND status IN ('planned', 'in_progress', 'on_hold')", [orderId]);   // completed / invoiced: leave them as they are
   const centerOf = await routes(db);
   const { rows: items } = await db.query(`
     SELECT oi.order_item_id, oi.pieces, p.category, p.profile_id, wl.work_order_line_id, wl.qty_ordered, wl.work_order_id
@@ -106,6 +109,7 @@ async function sync(db, orderId, who = 'CRM') {
       const { rows: [runs] } = await db.query('SELECT count(*)::int AS n FROM production_runs WHERE work_order_id = $1', [w.work_order_id]);
       if (!runs.n) {
         await db.query("UPDATE work_orders SET status = 'cancelled' WHERE work_order_id = $1", [w.work_order_id]);
+        await require('./schedule').clearFuture(db, w.work_order_id, who, 'No lines left on it');
         await event(db, w.work_order_id, 'cancelled', 'No lines left on it', who);
       }
     }
@@ -153,15 +157,20 @@ async function load(db, workOrderId, lock = false) {
 }
 
 // ---- status changes --------------------------------------------------------------------
-async function start(db, id, who) {
+async function start(db, id, who, { operator = null } = {}) {
   const w = await load(db, id, true);
   if (w.status !== 'planned') throw new WorkOrderError(`It's ${STATUS_LABEL[w.status].toLowerCase()}, not planned.`);
   const missing = await missingSpecs(db, id);
   if (missing.length) throw new WorkOrderError(`Line ${missing.map((m) => m.line_no).join(', ')} needs its drawing (and size) before this can start.`);
-  // Credit hold and deposit, the same as the order page (src/order-status.js).
+  // Credit hold, deposit and change orders, the same as the order page (src/order-status.js).
   await require('./order-status').startWork(db, w.order_id);
+  // Everything else the release needs (machine not down, material when that setting is on).
+  const Schedule = require('./schedule');
+  try { await Schedule.assertReleasable(db, id); } catch (e) { throw new WorkOrderError(e.message); }
+  const op = String(operator || '').trim() || null;
   await db.query(`UPDATE work_orders SET status = 'in_progress', actual_start = COALESCE(actual_start, now()),
-    operator = COALESCE(operator, $2) WHERE work_order_id = $1`, [id, who]);
+    operator = COALESCE($3, operator, $2) WHERE work_order_id = $1`, [id, who, op]);
+  await Schedule.onStart(db, id, op || w.operator || who);
   await event(db, id, 'started', null, who);
 }
 
@@ -171,6 +180,7 @@ async function hold(db, id, who, reason) {
   if (!['planned', 'in_progress', 'qc'].includes(w.status)) throw new WorkOrderError("It can't be put on hold now.");
   await db.query(`UPDATE work_orders SET status = 'on_hold', held_from = status, hold_reason = $2, hold_by = $3, hold_at = now()
     WHERE work_order_id = $1`, [id, reason.trim(), who]);
+  await require('./schedule').onStop(db, id);
   await event(db, id, 'hold', reason.trim(), who);
 }
 
@@ -178,6 +188,7 @@ async function release(db, id, who) {
   const w = await load(db, id, true);
   if (w.status !== 'on_hold') throw new WorkOrderError("It isn't on hold.");
   await db.query(`UPDATE work_orders SET status = COALESCE(held_from, 'planned'), held_from = NULL WHERE work_order_id = $1`, [id]);
+  if ((w.held_from || 'planned') === 'in_progress') await require('./schedule').onStart(db, id, w.operator || who);
   await event(db, id, 'released', `Hold lifted (was: ${w.hold_reason})`, who);
 }
 
@@ -190,6 +201,8 @@ async function finish(db, id, who, note) {
   }
   await db.query(`UPDATE work_orders SET status = 'qc', actual_start = COALESCE(actual_start, now()), actual_finish = now()
     WHERE work_order_id = $1`, [id]);
+  await require('./schedule').onStop(db, id);
+  await require('./schedule').clearFuture(db, id, who, 'Finished');
   await event(db, id, 'finished', left.length ? `Finished short: ${note.trim()}` : 'Ready for QC', who);
 }
 
@@ -203,6 +216,7 @@ async function qc(db, id, who, pass, note) {
     await event(db, id, 'qc_pass', String(note || '').trim() || null, who);
   } else {
     await db.query("UPDATE work_orders SET status = 'in_progress', actual_finish = NULL, qc_note = $2 WHERE work_order_id = $1", [id, note.trim()]);
+    await require('./schedule').onStart(db, id, w.operator || who);
     await event(db, id, 'qc_fail', note.trim(), who);
   }
 }
@@ -212,6 +226,8 @@ async function cancel(db, id, who, reason) {
   const w = await load(db, id, true);
   if (!OPEN.includes(w.status)) throw new WorkOrderError("It's already closed.");
   await db.query("UPDATE work_orders SET status = 'cancelled' WHERE work_order_id = $1", [id]);
+  await require('./schedule').onStop(db, id);
+  await require('./schedule').clearFuture(db, id, who, 'Cancelled');
   await event(db, id, 'cancelled', reason.trim(), who);
 }
 
@@ -327,5 +343,5 @@ async function backfillAll() {
 
 module.exports = {
   OPEN, STARTED, STATUS_LABEL, validOverride, WorkOrderError, woNo, sync, lines, missingSpecs, load, start, hold, release, finish, qc, cancel,
-  moveLine, reject, pick, mismatch, override, forLine, backfillAll, event,
+  moveLine, reject, pick, mismatch, override, forLine, backfillAll, event, routes,
 };

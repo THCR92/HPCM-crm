@@ -4343,3 +4343,226 @@ test('purchasing: approval, coil on the way for orders, partial and duplicate re
   assert.strictEqual(n((await one('SELECT count(*) FROM purchase_orders WHERE qbo_po_id IS NOT NULL OR qbo_bill_id IS NOT NULL')).count), 0);
   void tx;
 });
+
+test('production schedule: estimates, hours, holidays, DST, shared machines, conflicts, release checks, time, downtime, completion dates, batching, cancel', async () => {
+  const S = require('../src/schedule');
+  const D = require('../src/denver');
+  const { tx } = require('../src/db');
+  const form = (path, body, cookie) => fetch(base + path, { method: 'POST', body: new URLSearchParams(body), redirect: 'manual', headers: cookie ? { cookie } : {} });
+  const where = (res) => decodeURIComponent((res.headers.get('location') || '').replace(/\+/g, ' '));
+  const one = async (sql, params) => (await query(sql, params)).rows[0];
+  const tag = Math.random().toString(36).slice(2, 8);
+  const group = `T${tag}`.toUpperCase();
+  // Two test centers on one machine (like the SSQ2 in the shop and in the trailer), with their own hours.
+  const center = async (code) => (await one(`INSERT INTO work_centers (code, name, kind, uses_coil, machine_group, active, sort_order)
+    VALUES ($1, $1, 'machine', true, $2, true, 999) RETURNING *`, [`${code}${tag}`, group])).work_center_id;
+  const A = await center('A');
+  const B = await center('B');
+  for (const c of [A, B]) {
+    for (let d = 1; d <= 5; d += 1) await query("INSERT INTO work_hours (work_center_id, weekday, starts, ends) VALUES ($1, $2, '07:00', '15:30')", [c, d]);
+  }
+  const { rows: [col] } = await query(`INSERT INTO colors (name, finish) VALUES ('Sched ' || gen_random_uuid(), 'smooth') RETURNING color_id`);
+  const pbr = await productId('PNL-PBR-26');
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Sched ' || gen_random_uuid()) RETURNING customer_id");
+  const order = async (pieces, needBy = '2027-03-30', status = 'confirmed') => {
+    const out = await (await post('/orders', { customer_id: c.customer_id, job_name: 'Sched', need_by: needBy, sections: [
+      { area: 'wall', items: [{ product_id: pbr, color_id: col.color_id, pieces, length_in: 120, unit_price: 60 }] }] })).json();
+    assert.ok(out.ok, out.error);
+    const id = Number(out.redirect.split('/').pop());
+    if (status === 'confirmed') await form(`/orders/${id}/status`, { status: 'confirmed', need_by: needBy });
+    return id;
+  };
+  const woOf = async (orderId, to = A) => {
+    const w = await one("SELECT w.work_order_id FROM work_orders w JOIN work_centers wc USING (work_center_id) WHERE order_id = $1 AND wc.code = 'PANEL'", [orderId]);
+    await query('UPDATE work_orders SET work_center_id = $2 WHERE work_order_id = $1', [w.work_order_id, to]);
+    return w.work_order_id;
+  };
+  const run = (fn) => tx(fn);
+  const o1 = await order(10);
+  const w1 = await woOf(o1);
+
+  // No speeds set: no estimate, and the unset values are listed (nothing invented).
+  let e = await run((db) => S.estimate(db, w1));
+  assert.strictEqual(e.minutes, null);
+  assert.ok(e.missing.length && e.unset.includes('setup'), JSON.stringify(e));
+  await assert.rejects(run((db) => S.schedule(db, w1, { date: '2027-03-15', who: 'T' })), /no time estimate/i);
+  // 10 panels x 10' = 100 LF at 10 ft/min = 10 min, + 20 min setup = 30 min.
+  await query("UPDATE work_centers SET setup_min = 20 WHERE work_center_id IN ($1, $2)", [A, B]);
+  await query('INSERT INTO work_center_speeds (work_center_id, ft_per_min) VALUES ($1, 10), ($2, 10)', [A, B]);
+  e = await run((db) => S.estimate(db, w1));
+  assert.strictEqual(e.minutes, 30, JSON.stringify(e));
+
+  // Daylight saving: 7:00 is 14:00 UTC in March before the change, 13:00 UTC after it.
+  const now = D.at('2027-03-01', '06:00');
+  let r = await run((db) => S.schedule(db, w1, { date: '2027-03-12', time: '07:00', mode: 'at', who: 'T', now }));
+  assert.strictEqual(r.segs[0].start.toISOString(), '2027-03-12T14:00:00.000Z');
+  r = await run((db) => S.schedule(db, w1, { date: '2027-03-15', time: '07:00', mode: 'at', who: 'T', now }));
+  assert.strictEqual(r.segs[0].start.toISOString(), '2027-03-15T13:00:00.000Z');
+  assert.strictEqual(r.firm, false);
+
+  // Weekends and holidays are skipped.
+  await query("INSERT INTO shop_holidays (day, name) VALUES ('2027-03-17', 'Test holiday') ON CONFLICT (day) DO UPDATE SET name = 'Test holiday'");
+  const o2 = await order(10);
+  const w2 = await woOf(o2, B);
+  r = await run((db) => S.schedule(db, w2, { date: '2027-03-13', who: 'T', now }));   // Saturday
+  assert.strictEqual(D.local(r.segs[0].start).date, '2027-03-15');
+  assert.strictEqual(D.local(r.segs[0].start).time, '07:30', 'after the other job on the same machine');
+  r = await run((db) => S.schedule(db, w2, { date: '2027-03-17', who: 'T', now }));   // holiday
+  assert.strictEqual(D.local(r.segs[0].start).date, '2027-03-18');
+
+  // Same physical machine: a job can't start on top of another, even on the other center in the group.
+  await assert.rejects(run((db) => S.schedule(db, w2, { centerId: A, date: '2027-03-15', time: '07:10', mode: 'at', who: 'T', now })), /is on the machine then/);
+  // Out-of-date screen: someone else moved it first.
+  const { schedule_version: v2 } = await one('SELECT schedule_version FROM work_orders WHERE work_order_id = $1', [w2]);
+  await run((db) => S.schedule(db, w2, { date: '2027-03-18', who: 'T', now, version: v2 }));
+  await assert.rejects(run((db) => S.schedule(db, w2, { date: '2027-03-19', who: 'T', now, version: v2 })), /Someone else changed/);
+
+  // Two people scheduling different jobs on the one machine at the same moment: no overlap.
+  const o3 = await order(10);
+  const w3 = await woOf(o3, A);
+  await Promise.all([
+    run((db) => S.schedule(db, w2, { date: '2027-03-22', time: '07:00', mode: 'at', who: 'X', now })),
+    run((db) => S.schedule(db, w3, { date: '2027-03-22', who: 'Y', now })),
+  ]);
+  const { rows: overlap } = await query(`SELECT count(*)::int AS n FROM schedule_blocks a JOIN schedule_blocks b ON a.block_id < b.block_id
+    AND a.work_center_id IN ($1, $2) AND b.work_center_id IN ($1, $2) AND a.starts_at < b.ends_at AND b.starts_at < a.ends_at`, [A, B]);
+  assert.strictEqual(overlap[0].n, 0);
+
+  // Firm needs everything ready, and only a manager moves firm work.
+  await query('UPDATE customers SET credit_hold = true WHERE customer_id = $1', [c.customer_id]);
+  let checks = await S.releaseChecks({ query }, w1);
+  assert.ok(checks.some((x) => x.kind === 'credit' && x.blocking));
+  r = await run((db) => S.schedule(db, w1, { date: '2027-03-15', time: '07:00', mode: 'at', firm: true, canFirm: true, who: 'M', now }));
+  assert.strictEqual(r.firm, false, 'kept tentative while on credit hold');
+  let res = await form(`/work-orders/${w1}/start`, {});
+  assert.match(where(res), /credit hold/i);
+  await query('UPDATE customers SET credit_hold = false WHERE customer_id = $1', [c.customer_id]);
+  // Unpaid deposit.
+  await query('UPDATE orders SET deposit_required_pct = 50 WHERE order_id = $1', [o1]);
+  checks = await S.releaseChecks({ query }, w1);
+  assert.ok(checks.some((x) => x.kind === 'payment' && x.blocking));
+  await assert.rejects(run((db) => S.makeFirm(db, w1, { who: 'M' })), /Deposit|deposit/);
+  await query('UPDATE orders SET deposit_required_pct = NULL WHERE order_id = $1', [o1]);
+  // Short material: a warning unless the setting says to hold the start.
+  await query('UPDATE coil_line_needs SET short_lf = 50 WHERE order_id = $1', [o1]);
+  checks = await S.releaseChecks({ query }, w1);
+  assert.ok(checks.some((x) => x.kind === 'material' && !x.blocking));
+  await query("INSERT INTO app_settings (key, value) VALUES ('schedule_block_short_material', 'on') ON CONFLICT (key) DO UPDATE SET value = 'on'");
+  res = await form(`/work-orders/${w1}/start`, {});
+  assert.match(where(res), /Short 50 LF/);
+  await query("UPDATE app_settings SET value = '' WHERE key = 'schedule_block_short_material'");
+  await query('UPDATE coil_line_needs SET short_lf = 0 WHERE order_id = $1', [o1]);
+  await run((db) => S.makeFirm(db, w1, { who: 'M' }));
+  const prodCookie = await signIn('production');
+  res = await fetch(`${base}/schedule/work-orders/${w1}`, { method: 'POST', headers: { 'Content-Type': 'application/json', cookie: prodCookie }, body: JSON.stringify({ date: '2027-03-23' }) });
+  assert.strictEqual(res.status, 409);
+  assert.match((await res.json()).error, /only a manager/i);
+  res = await fetch(`${base}/schedule/work-orders/${w3}`, { method: 'POST', headers: { 'Content-Type': 'application/json', cookie: prodCookie }, body: JSON.stringify({ center_id: A, date: '2027-03-24' }) });
+  assert.strictEqual(res.status, 200, 'the shop can pencil in tentative work');
+
+  // A change waiting for approval holds up the start.
+  const chg = await (await post(`/orders/${o3}`, { customer_id: c.customer_id, job_name: 'Sched', need_by: '2027-03-30', change_reason: 'More panels',
+    sections: [{ area: 'wall', items: [{ product_id: pbr, color_id: col.color_id, pieces: 12, length_in: 120, unit_price: 60 }] }] })).json();
+  assert.ok(chg.change_order_id, JSON.stringify(chg));
+  checks = await S.releaseChecks({ query }, w3);
+  assert.ok(checks.some((x) => x.kind === 'change_order' && x.blocking));
+  res = await form(`/work-orders/${w3}/start`, {});
+  assert.match(where(res), /Change order/);
+
+  // Time at the machine: start, pause, resume, down, operator change, finish; one open entry at a time.
+  res = await form(`/work-orders/${w1}/start`, { operator: 'Sam' });
+  assert.ok(!/error/.test(where(res)), where(res));
+  for (const [action, extra] of [['pause', {}], ['start', {}], ['down', { reason: 'jam', note: 'Misfeed' }], ['start', {}], ['operator', { operator: 'Lee' }]]) {
+    res = await form(`/work-orders/${w1}/time`, { action, ...extra });
+    assert.ok(!/error/.test(where(res)), `${action}: ${where(res)}`);
+  }
+  res = await form(`/work-orders/${w1}/time`, { action: 'start' });
+  assert.match(where(res), /already running/);
+  const { rows: openTimes } = await query('SELECT * FROM work_order_time WHERE work_order_id = $1 AND ended_at IS NULL', [w1]);
+  assert.strictEqual(openTimes.length, 1);
+  assert.strictEqual(openTimes[0].operator, 'Lee');
+  // A job that ran across two days: yesterday's two hours count once.
+  await query("UPDATE work_order_time SET started_at = started_at - interval '1 day', ended_at = started_at - interval '1 day' + interval '2 hours' WHERE time_id = (SELECT min(time_id) FROM work_order_time WHERE work_order_id = $1 AND kind = 'run')", [w1]);
+  res = await form(`/work-orders/${w1}/finish`, { note: 'Short test' });
+  const w1row = await one('SELECT status, actual_minutes FROM work_orders WHERE work_order_id = $1', [w1]);
+  assert.strictEqual(w1row.status, 'qc');
+  assert.ok(Number(w1row.actual_minutes) >= 119 && Number(w1row.actual_minutes) < 130, String(w1row.actual_minutes));
+  assert.strictEqual((await one('SELECT count(*)::int AS n FROM work_order_time WHERE work_order_id = $1 AND ended_at IS NULL', [w1])).n, 0);
+  assert.strictEqual((await one('SELECT count(*)::int AS n FROM schedule_blocks WHERE work_order_id = $1 AND starts_at > now()', [w1])).n, 0, 'finished: off the calendar ahead');
+  // QC fail sends it back to production and the clock runs again.
+  await form(`/work-orders/${w1}/qc`, { pass: '0', note: 'Bad hem' });
+  assert.strictEqual((await one("SELECT count(*)::int AS n FROM work_order_time WHERE work_order_id = $1 AND ended_at IS NULL AND kind = 'run'", [w1])).n, 1);
+
+  // A breakdown lands on scheduled work: the jobs it hits and where they'd go.
+  await run((db) => S.schedule(db, w2, { date: '2027-04-05', time: '07:00', mode: 'at', who: 'T', now }));
+  const down = await run((db) => S.addDowntime(db, { centerId: A, kind: 'maintenance', startsAt: D.at('2027-04-05', '06:00'), endsAt: D.at('2027-04-06', '12:00'), reason: 'Rolls', who: 'M' }));
+  const plan = await S.proposePlan({ query }, down.downtime_id, { now });
+  assert.deepStrictEqual(plan.jobs.map((j) => j.work_order_id), [w2], 'other center on the same machine is affected too');
+  assert.strictEqual(D.local(plan.plan[0].new_start).date, '2027-04-06');
+  assert.strictEqual(D.local(plan.plan[0].new_start).time, '12:00');
+  await run((db) => S.applyPlan(db, down.downtime_id, { who: 'M', now }));
+  const moved = await one('SELECT min(starts_at) AS s FROM schedule_blocks WHERE work_order_id = $1', [w2]);
+  assert.strictEqual(D.local(moved.s).time, '12:00');
+  // Nothing new can be put inside the maintenance.
+  r = await run((db) => S.schedule(db, w3, { centerId: A, date: '2027-04-05', who: 'T', now }));
+  assert.ok(r.segs[0].start >= D.at('2027-04-06', '12:00'), r.segs[0].start.toISOString());
+
+  // Earliest completion for a quote: nothing is held on the calendar, and a too-early request is flagged.
+  const blocksBefore = (await one('SELECT count(*)::int AS n FROM schedule_blocks')).n;
+  const q = await order(10, '2027-03-02', 'quote');
+  let est = await run((db) => S.earliest(db, q, { now }));
+  assert.ok(!est.date && est.unknown.length, 'no speeds on the real machine yet: says so instead of guessing');
+  const panel = (await one("SELECT work_center_id FROM work_centers WHERE code = 'PANEL'")).work_center_id;
+  const { speed_id: tmpSpeed } = await one('INSERT INTO work_center_speeds (work_center_id, product_id, ft_per_min, note) VALUES ($1, $2, 10, $3) RETURNING speed_id', [panel, pbr, `test ${tag}`]);
+  est = await run((db) => S.earliest(db, q, { now, save: true, who: 'T' }));
+  await query('DELETE FROM work_center_speeds WHERE speed_id = $1', [tmpSpeed]);
+  assert.ok(est.date, JSON.stringify(est));
+  assert.strictEqual(est.late, true, 'requested 3/2 can not be met with coil to order');
+  assert.strictEqual((await one('SELECT count(*)::int AS n FROM schedule_blocks')).n, blocksBefore, 'a quote holds no time');
+  // The promised date only changes when a person changes it, with a reason.
+  await run((db) => S.promise(db, o2, '2027-04-10', null, 'Sales'));
+  await run((db) => S.earliest(db, o2, { now, save: true }));
+  assert.strictEqual(D.local((await one('SELECT promised_on FROM orders WHERE order_id = $1', [o2])).promised_on).date >= '2027-04-09', true);
+  await assert.rejects(run((db) => S.promise(db, o2, '2027-04-14', '', 'Sales')), /Say why/);
+  await run((db) => S.promise(db, o2, '2027-04-14', 'Machine maintenance', 'Sales'));
+  assert.strictEqual((await one('SELECT count(*)::int AS n FROM order_promise_log WHERE order_id = $1', [o2])).n, 2);
+  res = await form(`/orders/${o2}/completion`, {});
+  assert.match(where(res), /worked out/);
+
+  // Batching: two unscheduled jobs on the same coil and machine, due close together.
+  const o4 = await order(5, '2027-03-29');
+  const o5 = await order(6, '2027-03-31');
+  const w4 = await woOf(o4, B);
+  const w5 = await woOf(o5, A);
+  const sug = (await S.suggestions({ query })).find((s) => s.jobs.some((j) => j.work_order_id === w4));
+  assert.ok(sug && sug.jobs.some((j) => j.work_order_id === w5), 'same coil on the same machine is suggested');
+  res = await form('/schedule/suggestions/apply', { wo: w4 }, prodCookie);
+  assert.strictEqual(res.status, 403, 'only a manager applies a suggestion');
+  const done = await run((db) => S.applyBatch(db, [w4, w5], { who: 'M', now }));
+  assert.strictEqual(done[1].segs[0].start.getTime(), done[0].segs[done[0].segs.length - 1].end.getTime(), 'back to back');
+
+  // Cancelling the order takes its work off the calendar.
+  assert.ok((await one('SELECT count(*)::int AS n FROM schedule_blocks WHERE work_order_id = $1', [w5])).n > 0);
+  await form(`/orders/${o5}/status`, { status: 'cancelled' });
+  assert.strictEqual((await one('SELECT count(*)::int AS n FROM schedule_blocks WHERE work_order_id = $1', [w5])).n, 0);
+
+  // Pages load (calendar views, dashboard, shop screen without money, setup, downtime, suggestions).
+  for (const p of ['/schedule', '/schedule?view=day&date=2027-03-15', '/schedule?view=month&date=2027-03-15', `/schedule?center=${A}&q=Sched`,
+    '/schedule/dashboard', '/schedule/setup', '/schedule/downtime', `/schedule/downtime/${down.downtime_id}`, '/schedule/suggestions', `/work-orders/${w1}`, `/orders/${o2}`]) {
+    res = await fetch(base + p);
+    assert.strictEqual(res.status, 200, p);
+  }
+  res = await fetch(`${base}/schedule/shop`);
+  const tv = await res.text();
+  assert.strictEqual(res.status, 200);
+  assert.ok(!/\$\d/.test(tv), 'no money on the shop screen');
+  res = await fetch(`${base}/schedule/setup`, { headers: { cookie: await signIn('sales') } });
+  assert.strictEqual(res.status, 403);
+
+  // Tidy up the shared test data.
+  await query("DELETE FROM shop_holidays WHERE name = 'Test holiday'");
+  await query('DELETE FROM work_center_downtime WHERE work_center_id IN ($1, $2)', [A, B]);
+  await query('DELETE FROM schedule_blocks WHERE work_center_id IN ($1, $2)', [A, B]);
+  await query("UPDATE work_orders SET status = 'cancelled' WHERE work_center_id IN ($1, $2)", [A, B]);
+  await query('UPDATE work_centers SET active = false WHERE work_center_id IN ($1, $2)', [A, B]);
+});
