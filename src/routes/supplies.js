@@ -71,7 +71,7 @@ router.get('/supplies', async (req, res) => {
     ORDER BY array_position(enum_range(NULL::product_category), category), name`);
   const { rows: colors } = await query(`SELECT color_id, label FROM v_colors WHERE active AND NOT EXISTS (SELECT 1 FROM suppliers s WHERE s.supplier_id = v_colors.supplier_id AND NOT s.active) ORDER BY supplier_name NULLS FIRST, name, finish_sort`);
   const lowCount = all.filter(low).length;
-  const prices = can('prices');
+  const prices = can('costs'); // costs, not selling prices (finding 23)
   const totalValue = all.reduce((a, r) => a + (r.value > 0 ? r.value : 0), 0);
   const noCost = all.filter((r) => r.on_hand > 0 && r.avg_cost === null).length;
 
@@ -148,7 +148,7 @@ router.post('/supplies', need('inventory'), async (req, res) => {
   if (!(n >= 0) || String(b.qty).trim() === '') return back(res, '/supplies', 'Enter how many.');
   if (!TXN_LABEL[b.what] || b.what === 'order') return back(res, '/supplies', 'Pick what happened.');
   const colorId = p.stock_by_color ? Number(b.color_id) || null : null;
-  const cost = can('prices') && ['receive', 'count'].includes(b.what) ? optNum(b.unit_cost) : null;
+  const cost = can('costs') && ['receive', 'count'].includes(b.what) ? optNum(b.unit_cost) : null;
   if (cost !== null && !(cost >= 0)) return back(res, '/supplies', 'Cost must be zero or more.');
   const id = await tx(async (db) => {
     const supplyId = await supplyRow(db, p.product_id, colorId);
@@ -182,7 +182,7 @@ router.get('/supplies/:id(\\d+)', async (req, res) => {
       AND o.status IN ('confirmed', 'in_production', 'ready')
     GROUP BY o.order_id, c.display_name ORDER BY o.need_by NULLS LAST`, [s.product_id, s.color_id]);
   const u = s.pricing_unit;
-  const prices = can('prices');
+  const prices = can('costs'); // costs, not selling prices (finding 23)
   res.send(layout({
     title: s.name, active: '/supplies',
     body: html`
@@ -227,7 +227,7 @@ router.post('/supplies/:id(\\d+)/settings', need('inventory'), async (req, res) 
   if (cost !== null && !(cost >= 0)) return back(res, `/supplies/${req.params.id}`, 'Cost must be zero or more.');
   await query(`UPDATE supply_stock SET reorder_at = $2, location = $3,
       avg_cost = CASE WHEN $5 THEN $4 ELSE avg_cost END WHERE supply_id = $1`,
-  [req.params.id, r, clean(req.body.location), cost, can('prices') && 'avg_cost' in req.body]);
+  [req.params.id, r, clean(req.body.location), cost, can('costs') && 'avg_cost' in req.body]);
   res.redirect(`/supplies/${req.params.id}?saved=1`);
 });
 
@@ -274,7 +274,7 @@ function toolForm(t, items) {
     <label>Where it's kept<input name="location" value="${t.location}"></label>
     ${isNew ? '' : html`<label>Status<select name="status">${Object.entries(TOOL_STATUS).map(([k, v]) =>
       html`<option value="${k}" ${t.status === k ? 'selected' : ''}>${v}</option>`)}</select></label>`}
-    ${can('prices') ? html`<label>Cost<input name="purchase_cost" type="number" step="0.01" min="0" value="${t.purchase_cost ?? ''}"></label>` : ''}
+    ${can('costs') ? html`<label>Cost<input name="purchase_cost" type="number" step="0.01" min="0" value="${t.purchase_cost ?? ''}"></label>` : ''}
     <label>Bought on<input name="purchased_on" type="date" value="${t.purchased_on}"></label>
     <label class="span2">Notes<input name="notes" value="${t.notes}"></label>
     <div class="span2 actions"><button class="btn primary">${isNew ? 'Add tool' : 'Save'}</button></div>
@@ -303,7 +303,7 @@ router.get('/tools', async (req, res) => {
       <div class="rtile"><div class="n">${tools.filter((t) => t.status === 'available' && !t.rental_id).length}</div><div class="label">In the shop</div></div>
       <div class="rtile"><div class="n">${out.length}</div><div class="label">Rented out</div></div>
       <div class="rtile ${late.length ? 'warn' : ''}"><div class="n">${late.length}</div><div class="label">Overdue</div></div>
-      ${can('prices') ? html`<div class="rtile"><div class="n">${money(toolValue)}</div><div class="label">Tools at cost</div></div>` : ''}
+      ${can('costs') ? html`<div class="rtile"><div class="n">${money(toolValue)}</div><div class="label">Tools at cost</div></div>` : ''}
     </div>
     ${can('inventory') ? html`<details class="card" style="margin-top:1rem" ${tools.length ? '' : 'open'}>
       <summary><strong>Add a tool</strong></summary>
@@ -366,7 +366,7 @@ router.post('/tools', need('inventory'), async (req, res) => {
       const { rows: [r] } = await db.query(`
         INSERT INTO tools (name, tag, serial_number, rental_product_id, location, purchase_cost, purchased_on, notes)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING tool_id`,
-      [t.name, t.tag, t.serial_number, rp, t.location, can('prices') ? t.purchase_cost : null, t.purchased_on, t.notes]);
+      [t.name, t.tag, t.serial_number, rp, t.location, can('costs') ? t.purchase_cost : null, t.purchased_on, t.notes]);
       return r.tool_id;
     });
     res.redirect(`/tools/${id}?saved=1`);
@@ -397,7 +397,7 @@ router.get('/tools/:id(\\d+)', async (req, res) => {
       <a class="btn" href="/labels/tools?id=${t.tool_id}">Print label</a></div>
     ${alert(req)}
     <p>${toolState(t)}</p>
-    ${can('prices') && (t.purchase_cost || earned.amount) ? html`<div class="rtiles" style="margin-bottom:1rem">
+    ${can('costs') && (t.purchase_cost || earned.amount) ? html`<div class="rtiles" style="margin-bottom:1rem">
       <div class="rtile"><div class="n">${money(earned.amount)}</div><div class="label">Rent billed</div>
         <div class="sub">${history.length} rental${history.length === 1 ? '' : 's'}</div></div>
       ${t.purchase_cost ? html`<div class="rtile"><div class="n">${money(t.purchase_cost)}</div><div class="label">Cost</div>
@@ -428,7 +428,7 @@ router.post('/tools/:id(\\d+)', need('inventory'), async (req, res) => {
                purchase_cost = CASE WHEN $11 THEN $10 ELSE purchase_cost END
         WHERE tool_id = $1`,
       [req.params.id, t.name, t.tag, t.serial_number, rp, t.location, t.status, t.purchased_on, t.notes,
-        t.purchase_cost, can('prices')]);
+        t.purchase_cost, can('costs')]);
     });
     res.redirect(`${path}?saved=1`);
   } catch (err) {

@@ -452,7 +452,7 @@ router.get('/dispatch/equipment', need('dispatch'), async (req, res) => {
   const form = html`<form method="post" action="/dispatch/equipment/vehicles${v.vehicle_id ? `/${v.vehicle_id}` : ''}" class="grid2 card">
     <h2 class="span2">${v.vehicle_id ? `Edit ${v.name}` : 'Add a truck, trailer or other equipment'}</h2>
     <label>Kind<select name="kind">${['truck', 'trailer', 'other'].map((k) => html`<option ${v.kind === k ? 'selected' : ''}>${k}</option>`)}</select></label>
-    ${VFIELDS.map(([k, l, t]) => html`<label>${l}<input name="${k}" type="${t}" ${t === 'number' ? 'step="any" min="0"' : ''} value="${v[k] ?? ''}"></label>`)}
+    ${VFIELDS.filter(([k]) => k !== 'cost_per_mile' || can('costs')).map(([k, l, t]) => html`<label>${l}<input name="${k}" type="${t}" ${t === 'number' ? 'step="any" min="0"' : ''} value="${v[k] ?? ''}"></label>`)}
     <label class="check"><input type="checkbox" name="mile_rate_includes_fuel" value="1" ${v.mile_rate_includes_fuel ? 'checked' : ''}> Cost per mile includes fuel</label>
     <label class="check"><input type="checkbox" name="mile_rate_includes_driver" value="1" ${v.mile_rate_includes_driver ? 'checked' : ''}> Cost per mile includes the driver</label>
     <label class="check span2"><input type="checkbox" name="checked" value="1"> I checked these numbers against the maker's papers (door sticker, title, manual) and they're right for how we load</label>
@@ -463,11 +463,11 @@ router.get('/dispatch/equipment', need('dispatch'), async (req, res) => {
   res.send(layout({ title: 'Trucks, trailers and drivers', active: '/dispatch', body: html`
     <p><a href="/dispatch">← Dispatch</a></p><h1>Trucks, trailers and drivers</h1>${flash(req.query)}
     <p class="muted">Enter limits only from the maker's papers (door sticker, title, owner's manual). The CRM never fills them in, and its warnings are planning help, not a legal or safety clearance.</p>
-    <table class="list"><thead><tr><th>Name</th><th>Kind</th><th>Deck</th><th>Longest load</th><th>Payload</th><th>GVWR / GCWR</th><th>Per mile</th><th>Checked</th><th>Drivers</th></tr></thead><tbody>
+    <table class="list"><thead><tr><th>Name</th><th>Kind</th><th>Deck</th><th>Longest load</th><th>Payload</th><th>GVWR / GCWR</th>${can('costs') ? html`<th>Per mile</th>` : ''}<th>Checked</th><th>Drivers</th></tr></thead><tbody>
       ${vs.map((x) => html`<tr class="${x.active ? '' : 'muted'}"><td><a href="?edit=${x.vehicle_id}">${x.name}</a> ${x.make_model || ''}</td><td>${x.kind}</td>
         <td>${x.deck_length_ft ? `${num(x.deck_length_ft)}' × ${num(x.deck_width_ft)}'` : html`<span class="warn-text">not set</span>`}</td><td>${x.max_load_length_ft ? `${num(x.max_load_length_ft)}'` : html`<span class="warn-text">not set</span>`}</td>
         <td>${x.payload_lb ? `${num(x.payload_lb, 0)} lb` : html`<span class="warn-text">not set</span>`}</td><td>${x.gvwr_lb ? num(x.gvwr_lb, 0) : '—'} / ${x.gcwr_lb ? num(x.gcwr_lb, 0) : '—'}</td>
-        <td>${x.cost_per_mile !== null ? money(x.cost_per_mile) : html`<span class="warn-text">not set</span>`}</td><td>${x.specs_checked_at ? `✓ ${x.specs_checked_by}` : html`<span class="warn-text">no</span>`}</td>
+        ${can('costs') ? html`<td>${x.cost_per_mile !== null ? money(x.cost_per_mile) : html`<span class="warn-text">not set</span>`}</td>` : ''}<td>${x.specs_checked_at ? `✓ ${x.specs_checked_by}` : html`<span class="warn-text">no</span>`}</td>
         <td>${ds.filter((d) => vd.some((y) => y.vehicle_id === x.vehicle_id && y.driver_id === d.driver_id)).map((d) => d.name).join(', ')}</td></tr>`)}</tbody></table>
     ${form}
     <h2>Out of service</h2>
@@ -488,11 +488,14 @@ router.post('/dispatch/equipment/vehicles/:id(\\d+)?', need('dispatch'), async (
   const b = req.body; const id = optNum(req.params.id);
   if (!clean(b.name)) return back(res, '/dispatch/equipment', 'Give it a name.', true);
   const vals = VFIELDS.map(([k, , t]) => (t === 'number' ? optNum(b[k]) : clean(b[k])));
+  // Only people who may see costs set the cost per mile (finding 23); others keep what's there.
+  const keepCost = !can('costs');
   const drivers = b.driver_id === undefined ? [] : [].concat(b.driver_id).map(Number);
   await tx(async (db) => {
     let vid = id;
     if (id) {
       const { rows: [old] } = await db.query('SELECT * FROM vehicles WHERE vehicle_id = $1', [id]);
+      if (keepCost) vals[VFIELDS.findIndex(([k]) => k === 'cost_per_mile')] = old.cost_per_mile;
       const changed = VFIELDS.some(([k], i) => String(old[k] ?? '') !== String(vals[i] ?? '') && !['notes', 'name', 'plate', 'unit_no', 'cost_per_mile'].includes(k));
       await db.query(`UPDATE vehicles SET kind = $2, ${VFIELDS.map(([k], i) => `${k} = $${i + 3}`).join(', ')}, mile_rate_includes_fuel = $${VFIELDS.length + 3},
           mile_rate_includes_driver = $${VFIELDS.length + 4}, active = $${VFIELDS.length + 5},
@@ -500,6 +503,7 @@ router.post('/dispatch/equipment/vehicles/:id(\\d+)?', need('dispatch'), async (
           specs_checked_at = CASE WHEN $${VFIELDS.length + 6} THEN now() WHEN $${VFIELDS.length + 8} THEN NULL ELSE specs_checked_at END WHERE vehicle_id = $1`,
       [id, b.kind, ...vals, b.mile_rate_includes_fuel === '1', b.mile_rate_includes_driver === '1', b.active === '1', b.checked === '1', userName(), changed]);
     } else {
+      if (keepCost) vals[VFIELDS.findIndex(([k]) => k === 'cost_per_mile')] = null;
       const { rows: [v] } = await db.query(`INSERT INTO vehicles (kind, ${VFIELDS.map(([k]) => k).join(', ')}, mile_rate_includes_fuel, mile_rate_includes_driver, active, specs_checked_by, specs_checked_at)
         VALUES ($1, ${VFIELDS.map((_, i) => `$${i + 2}`).join(', ')}, $${VFIELDS.length + 2}, $${VFIELDS.length + 3}, true, $${VFIELDS.length + 4}, $${VFIELDS.length + 5}) RETURNING vehicle_id`,
       [['truck', 'trailer', 'other'].includes(b.kind) ? b.kind : 'truck', ...vals, b.mile_rate_includes_fuel === '1', b.mile_rate_includes_driver === '1',

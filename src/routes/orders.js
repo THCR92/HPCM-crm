@@ -263,12 +263,13 @@ function parseHeader(b) {
     accessories_checked: b.accessories_checked === true || b.accessories_checked === 'true',
     closure_qty: closureQty(b.closure_qty),
     delivery_charge: amount(b.delivery_charge, 'Delivery charge'),
+    // Typed by the office (0 = waived) is kept; blank = figure it from the miles (finding 6).
+    delivery_charge_manual: !blank(b.delivery_charge) && (b.delivery_charge_manual === true || b.delivery_charge_manual === 'true'),
     // Blank = the standard fee (when the quote has standing seam or Board & Batten).
     setup_charge: blank(b.setup_charge) ? null : amount(b.setup_charge, 'Machine setup'),
     discount_amount: amount(b.discount_amount, 'Discount'),
     // Percent off the materials (Tyler 2026-12-02); the database keeps discount_amount equal to it.
     discount_pct: blank(b.discount_pct) ? null : discountPct(b.discount_pct),
-    deposit_amount: amount(b.deposit_amount, 'Deposit'),
     tax_rate: taxRate(b.tax_rate),
     tax_exempt: blank(b.tax_exempt) ? null : b.tax_exempt === true || b.tax_exempt === 'true',
     customer_memo: text(b.customer_memo, 1000),
@@ -488,7 +489,8 @@ async function saveOrder(orderId, body, {
   }
   // Delivery charge from the miles, when it isn't set (or it's a customer's quote: always ours).
   // Run on site is charged the same as a delivery (Tyler 2026-12-01).
-  if (atJob(header.fulfillment) && (autoDelivery || !header.delivery_charge)) {
+  if (autoDelivery) header.delivery_charge_manual = false;
+  if (atJob(header.fulfillment) && (autoDelivery || (!header.delivery_charge_manual && !header.delivery_charge))) {
     const d = await Delivery.quote(header.job_address_text);
     if (d.charge !== undefined) {
       header.delivery_charge = d.charge;
@@ -511,13 +513,19 @@ async function saveOrder(orderId, body, {
     if (orderId) {
       // A correction being applied opens the invoiced lines for this one save.
       if (correction) await db.query('UPDATE orders SET correcting = true WHERE order_id = $1', [orderId]);
-      const { rows: [cur] } = await db.query('SELECT status, correcting FROM orders WHERE order_id = $1 FOR UPDATE', [orderId]);
+      const { rows: [cur] } = await db.query('SELECT status, correcting, edit_version FROM orders WHERE order_id = $1 FOR UPDATE', [orderId]);
       if (!cur) throw new UserError('Order not found.');
+      // A tab opened before someone else saved, changed the status or approved a change can't
+      // save over it (finding 21). An approved change order is applied as it was approved.
+      const seen = body.edit_version;
+      if (!applying && seen !== undefined && seen !== null && seen !== '' && Number(seen) !== Number(cur.edit_version)) {
+        throw new UserError('Someone changed this order after you opened it, so your changes were not saved. Copy anything you typed, open the order again and make the change there.');
+      }
       correcting = cur.correcting && CORRECTABLE.includes(cur.status);
       if (!EDITABLE.includes(cur.status) && !correcting && !applying) {
         throw new UserError(`This order is ${STATUS_LABEL[cur.status].toLowerCase()} and can't be edited. Reopen it first.`);
       }
-      await db.query(`UPDATE orders SET ${cols.map((c, i) => `${c} = $${i + 1}`).join(', ')}
+      await db.query(`UPDATE orders SET ${cols.map((c, i) => `${c} = $${i + 1}`).join(', ')}, edit_version = edit_version + 1
                       WHERE order_id = $${cols.length + 1}`, [...cols.map((c) => header[c]), orderId]);
     } else {
       const { rows: [o] } = await db.query(`
@@ -840,33 +848,11 @@ router.post('/:id(\\d+)/status', async (req, res) => {
   if (APPROVED.includes(status) && !cur.need_by && !needBy) {
     return res.redirect(`${back}?status_error=${encodeURIComponent('Set a Need-by date to approve this quote.')}`);
   }
-  // Trim bent to the roof pitch can't be made without it.
+  // Manufacturing specs (pitch, rib, size, drawings): one shared list (src/specs.js, finding 18).
   if (APPROVED.includes(status)) {
-    const { rows: noPitch } = await query(`SELECT p.name FROM order_items oi JOIN products p USING (product_id)
-      WHERE oi.order_id = $1 AND p.needs_pitch > 0 AND oi.pitch IS NULL ORDER BY oi.line_no`, [req.params.id]);
-    if (noPitch.length) {
-      return res.redirect(`${back}?status_error=${encodeURIComponent(`Enter the roof pitch on ${[...new Set(noPitch.map((r) => r.name))].join(', ')} (edit the quote) before approving.`)}`);
-    }
-    // Standing seam needs its rib finish (Tyler 2026-12-01).
-    const { rows: noRib } = await query(`SELECT DISTINCT p.name FROM order_items oi JOIN products p USING (product_id)
-      JOIN panel_profiles pp USING (profile_id) WHERE oi.order_id = $1 AND pp.has_rib AND oi.rib IS NULL ORDER BY p.name`, [req.params.id]);
-    if (noRib.length) {
-      return res.redirect(`${back}?status_error=${encodeURIComponent(`Pick Flat, Bead rib or Striations on ${noRib.map((r) => r.name).join(', ')} (edit the quote) before approving.`)}`);
-    }
-    // Made-to-fit items (chimney caps) need their size and a drawing on the line.
-    const { rows: noDims } = await query(`SELECT p.name, oi.dims IS NULL AS no_size FROM order_items oi JOIN products p USING (product_id)
-      WHERE oi.order_id = $1 AND p.needs_dims AND (oi.dims IS NULL OR NOT EXISTS (SELECT 1 FROM order_attachments a
-        WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof)) ORDER BY oi.line_no`, [req.params.id]);
-    if (noDims.length) {
-      return res.redirect(`${back}?status_error=${encodeURIComponent(`${[...new Set(noDims.map((r) => r.name))].join(', ')} needs its size (top and side height) and a drawing uploaded to its line (edit the quote) before approving.`)}`);
-    }
-    // Items made from a drawing (commercial box gutters and downspouts, Tyler 2026-11-30).
-    const { rows: noDrawing } = await query(`SELECT DISTINCT p.name FROM order_items oi JOIN products p USING (product_id)
-      WHERE oi.order_id = $1 AND p.needs_drawing AND NOT EXISTS (SELECT 1 FROM order_attachments a
-        WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof) ORDER BY p.name`, [req.params.id]);
-    if (noDrawing.length) {
-      return res.redirect(`${back}?status_error=${encodeURIComponent(`Upload a drawing to the ${noDrawing.map((r) => r.name).join(', ')} line${noDrawing.length === 1 ? '' : 's'} (edit the quote) before approving.`)}`);
-    }
+    const Specs = require('../specs');
+    const msg = Specs.message(await Specs.missing({ query }, { orderId: Number(req.params.id) }), '(edit the quote) before approving');
+    if (msg) return res.redirect(`${back}?status_error=${encodeURIComponent(msg)}`);
   }
   // Not Ready or Completed while a change waits or a work order isn't finished: checked again
   // inside the save with the order locked (src/order-status.js), this is the quick answer.
@@ -892,9 +878,17 @@ router.post('/:id(\\d+)/status', async (req, res) => {
   if (stages.includes('order')) await Controls.freshen(Number(req.params.id));
   try {
   await tx(async (db) => {
-    await OrderStatus.lock(db, Number(req.params.id));
+    const now = await OrderStatus.lock(db, Number(req.params.id));
+    // Finding 14: an invoiced order's status box does nothing (and has no side effects), and a
+    // page opened before the order moved on (another tab, another person) can't act on it.
+    if (now.status === 'invoiced') throw new OrderStatus.StatusError('This order is invoiced. Use "Correct this order" to change it.');
+    const seen = req.body.from_status || cur.status;
+    if (now.status !== seen || now.status !== cur.status) {
+      throw new OrderStatus.StatusError(`The order changed to ${STATUS_LABEL[now.status] || now.status} since this page was opened. Reload the page and try again.`);
+    }
+    if (now.status === status) throw new OrderStatus.StatusError(`It's already ${STATUS_LABEL[status] || status}.`);
     for (const stage of stages) await Controls.gate(db, Number(req.params.id), stage);
-    if (finishing) await OrderStatus.finishChecks(db, Number(req.params.id), userName(), { tickAll: req.body.tick_all === '1' });
+    if (finishing) await OrderStatus.finishChecks(db, Number(req.params.id), userName(), { tickAll: req.body.tick_all === '1', leaving: status === 'completed' });
     await db.query(`
       UPDATE orders SET status = $1::order_status,
              need_by = COALESCE($3::date, need_by),
@@ -905,6 +899,7 @@ router.post('/:id(\\d+)/status', async (req, res) => {
              approved_by = CASE WHEN status = 'quote' AND $1::order_status <> ALL ('{quote,cancelled}'::order_status[])
                                 THEN $4 ELSE approved_by END,
              updated_by = $4,
+             edit_version = edit_version + 1,
              -- Sent back to a quote to be redone: the customer answers it again. A portal quote
              -- keeps the customer's yes, so their manager can place it when the job is ready.
              customer_decision = CASE WHEN $1::order_status = 'quote' AND status <> 'quote' AND NOT from_portal THEN NULL ELSE customer_decision END,
@@ -1217,8 +1212,7 @@ const totalsRows = (o) => html`
   <tr><th>${o.tax_exempt_effective ? 'Sales tax (exempt)' : `Sales tax (${num(o.tax_rate, 3)}%)`}</th>
     <td>${money(o.tax_amount)}</td></tr>
   <tr class="grand"><th>Total</th><td>${money(o.grand_total)}</td></tr>
-  ${o.deposit_amount ? html`<tr><th>Deposit received</th><td>−${money(o.deposit_amount)}</td></tr>
-    <tr><th>Balance due</th><td>${money(o.grand_total - o.deposit_amount)}</td></tr>` : ''}`;
+  ${require('../balance').balanceRows(o).map(([k, v]) => html`<tr><th>${k}</th><td>${v < 0 ? `−${money(-v)}` : money(v)}</td></tr>`)}`;
 
 // The customer's copy of a quote or order. The portal can hide line prices
 // (linePrices) or the order totals (totals) per customer.
@@ -1469,6 +1463,7 @@ router.get('/:id(\\d+)', async (req, res) => {
         <form method="post" action="/orders/${o.order_id}/status" class="inline"${o.status === 'quote' ? html`
           data-order-check="${(o.customer_portal || o.from_portal) && !o.placed_in_portal ? `${o.customer_name} has not placed this order in their portal. ` : ''}Make this quote an order? The shop will buy metal and build it. The invoice goes to QuickBooks when it's Ready. Only do this when the customer says to go ahead."
           onsubmit="return !['confirmed','in_production','ready','completed'].includes(this.status.value) || confirm(this.dataset.orderCheck)"` : ''}>
+          <input type="hidden" name="from_status" value="${o.status}">
           <select name="status" required><option value="">Change to…</option>${nextStatuses.map((s) => html`<option value="${s}">${STATUS_LABEL[s]}</option>`)}</select>
           ${o.need_by || o.status !== 'quote' ? '' : html`<label class="inline-date" title="Needed to approve a quote">Need by
             <input type="date" name="need_by"></label>`}
@@ -1566,6 +1561,7 @@ router.get('/:id(\\d+)', async (req, res) => {
       <p class="muted small">For the office only: prices don't show on the cut list, on screen or printed.</p>
       ${await qboLine(o)}
       ${await depositLine(o)}
+      ${await manualDeposits(o)}
       <table class="list">
         <thead><tr><th class="num">Line</th><th>Item</th><th class="num">Billed</th><th class="num">Price</th><th class="num">Amount</th></tr></thead>
         <tbody>${o.sections.flatMap((s) => s.items).map((i) => html`
@@ -1840,6 +1836,61 @@ const canRent = () => can('inventory') || can('quotes');
 
 // The deposit invoice (Tyler 2026-11-24): send one for part of the total before the full
 // invoice, see whether it's paid, and change it until it is.
+// Deposits received outside QuickBooks (finding 13): only people with the credit permission
+// record them, with how they were paid and a reference; entries are never edited, only corrected.
+async function manualDeposits(o) {
+  if (!can('prices')) return '';
+  const { rows } = await query('SELECT * FROM order_deposits WHERE order_id = $1 ORDER BY entered_at', [o.order_id]);
+  const may = can('credit') && o.status !== 'quote' && o.status !== 'cancelled';
+  if (!rows.length && !may) return '';
+  const METHOD = { check: 'Check', cash: 'Cash', card: 'Card', ach: 'Bank transfer', other: 'Other', carried_over: 'Carried over', correction: 'Correction' };
+  return html`<div class="no-print small" id="deposits-received"><strong>Deposits received outside QuickBooks:</strong> ${money(o.deposit_amount || 0)}
+    ${rows.length ? html`<ul>${rows.map((d) => html`<li>${money(d.amount)} · ${METHOD[d.method] || d.method}${d.reference ? ` #${d.reference}` : ''} · received ${date(d.received_on)}
+      · entered by ${d.entered_by} ${date(d.entered_at)}${d.note ? html` · <span class="muted">${d.note}</span>` : ''}</li>`)}</ul>` : ''}
+    ${may ? html`<details><summary>Record a deposit received</summary>
+      <form method="post" action="/orders/${o.order_id}/deposits" class="stack">
+        <label>Amount ($; a negative amount corrects an earlier entry)<input name="amount" type="number" step="0.01" required></label>
+        <label>How it was paid<select name="method" required><option value="">Choose…</option>${['check', 'cash', 'card', 'ach', 'other', 'correction'].map((m) => html`<option value="${m}">${METHOD[m]}</option>`)}</select></label>
+        <label>Check, receipt or transaction number<input name="reference" maxlength="80"></label>
+        <label>Received on<input name="received_on" type="date" value="${require('../denver').today()}" required></label>
+        <label>Note (required for a correction)<input name="note" maxlength="500"></label>
+        <button class="btn small">Record deposit</button></form>
+      <p class="muted">Paid through a QuickBooks deposit invoice? That's counted on its own; don't enter it here too.</p></details>` : ''}</div>`;
+}
+
+router.post('/:id(\\d+)/deposits', need('credit'), async (req, res) => {
+  const id = Number(req.params.id);
+  const b = req.body;
+  const amt = Math.round(Number(b.amount) * 100) / 100;
+  const back = (msg, err) => res.redirect(`/orders/${id}?${err ? 'status_error' : 'notice'}=${encodeURIComponent(msg)}#deposits-received`);
+  const method = String(b.method || '');
+  if (!Number.isFinite(amt) || amt === 0) return back('Enter the deposit amount.', true);
+  if (!['check', 'cash', 'card', 'ach', 'other', 'correction'].includes(method)) return back('Say how the deposit was paid.', true);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(b.received_on || ''))) return back('Enter the date it was received.', true);
+  const note = String(b.note || '').trim().slice(0, 500) || null;
+  if ((amt < 0 || method === 'correction') && !note) return back('Say why: a correction needs a note.', true);
+  if (['check', 'card', 'ach'].includes(method) && !String(b.reference || '').trim()) return back('Enter the check, receipt or transaction number.', true);
+  try {
+    await tx(async (db) => {
+      const { rows: [o] } = await db.query('SELECT status::text AS status, deposit_amount FROM orders WHERE order_id = $1 FOR UPDATE', [id]);
+      if (!o) throw new UserError('Order not found.');
+      if (['quote', 'cancelled'].includes(o.status)) throw new UserError('Deposits are recorded on orders, not quotes or cancelled orders.');
+      const next = Math.round((Number(o.deposit_amount || 0) + amt) * 100) / 100;
+      if (next < 0) throw new UserError('That would make the deposits received less than zero.');
+      await db.query(`INSERT INTO order_deposits (order_id, amount, method, reference, received_on, note, entered_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)`, [id, amt, method, String(b.reference || '').trim().slice(0, 80) || null, b.received_on, note, userName()]);
+      await db.query('UPDATE orders SET deposit_amount = $2, updated_at = now() WHERE order_id = $1', [id, next]);
+      // The QuickBooks invoice shows deposits received: send the change if it's already there.
+      const { rows: [inv] } = await db.query('SELECT qbo_invoice_id FROM orders WHERE order_id = $1', [id]);
+      if (inv.qbo_invoice_id) await qbo.invoiceNeeded(db, id, { reason: 'Deposit recorded', by: userName() });
+    });
+  } catch (err) {
+    if (err instanceof UserError) return back(err.message, true);
+    throw err;
+  }
+  back(`Deposit ${amt < 0 ? 'correction' : ''} recorded.`);
+});
+
 async function depositLine(o) {
   if (!can('prices') || !(await qbo.connected())) return '';
   const act = can('approve') || can('status');
@@ -2314,22 +2365,13 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
   const used = typed > 0 ? typed : footage(pieces, len, { girth, coilWidth: coil.width_in }) + scrap;
   if (scrap > used) return back('Scrap can\'t be more than the coil feet used.');
   const who = (b.operator || '').trim() || userName();
-  class Promised extends Error {}
+  const Production = require('../production');
   try {
     await tx(async (db) => {
       await db.query('SELECT 1 FROM orders WHERE order_id = $1 FOR UPDATE', [orderId]);
-      // Footage on this coil promised to other lines (Tyler 2026-12-22): cut into it only when
-      // told to; those orders then reserve from other coils.
-      const { rows: [f] } = await db.query(`SELECT c.current_lf,
-          COALESCE((SELECT sum(r.lf - r.consumed_lf) FROM coil_reservations r WHERE r.coil_id = c.coil_id AND r.status = 'active'
-                    AND r.order_item_id IS DISTINCT FROM $2), 0) AS others,
-          (SELECT string_agg(DISTINCT o.order_number, ', ') FROM coil_reservations r JOIN orders o USING (order_id)
-            WHERE r.coil_id = c.coil_id AND r.status = 'active' AND r.order_item_id IS DISTINCT FROM $2) AS whose
-        FROM coils c WHERE c.coil_id = $1 FOR UPDATE`, [coil.coil_id, line.order_item_id]);
-      const free = Number(f.current_lf) - Number(f.others);
-      if (used > free + 0.05 && Number(f.others) > 0 && b.use_reserved !== '1') {
-        throw new Promised(`Only ${Math.max(0, Math.round(free * 10) / 10)} LF of coil ${coil.coil_tag} is free: ${Math.round(Number(f.others) * 10) / 10} LF is reserved for ${f.whose}. Pick another coil, or tick "Cut into coil reserved for other orders" (they'll reserve from other coils).`);
-      }
+      // Coil checks shared with stock runs and shearing (finding 17): usable coil, and footage
+      // promised to other lines only when told to (those orders then reserve from other coils).
+      await Production.protect(db, { coilId: coil.coil_id, lf: used, orderItemId: line.order_item_id, useReserved: b.use_reserved === '1' });
       if (problems.length && !overrideId) {
         overrideId = (await WorkOrders.override(db, { orderItemId: line.order_item_id, coilId: coil.coil_id, workOrderId: wo && wo.work_order_id,
           problems, reason: String(b.override_reason).trim(), who: userName() })).override_id;
@@ -2356,7 +2398,7 @@ router.post('/:id(\\d+)/runs', need('production'), async (req, res) => {
     });
     res.redirect(woBack ? `${woBack}#runs` : `/orders/${orderId}#production`);
   } catch (err) {
-    if (err instanceof Promised || err instanceof OrderStatus.StatusError) return back(err.message);
+    if (err instanceof Production.CoilUseError || err instanceof OrderStatus.StatusError) return back(err.message);
     const msg = runError(err);
     if (!msg) throw err;
     back(msg);

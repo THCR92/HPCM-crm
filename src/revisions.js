@@ -18,7 +18,8 @@ const ORDER_FIELDS = {
 // Small edits that don't need a change order (decisions 2026-12-22). A later Need by date is
 // one too; an earlier one isn't.
 const LIGHT = new Set(['job_name', 'po_number', 'sales_rep', 'contact_phone', 'contact_email', 'customer_memo', 'internal_notes',
-  'customer_login_id', 'completed_by', 'inspected_by', 'deposit_amount']);
+  'customer_login_id', 'completed_by', 'inspected_by']);
+// deposit_amount is no longer edited on the form (finding 13): it's recorded on the order page.
 // Money fields: shown only to people who see prices.
 const MONEY = new Set(['delivery_charge', 'setup_charge', 'discount_amount', 'discount_pct', 'deposit_amount', 'tax_rate']);
 

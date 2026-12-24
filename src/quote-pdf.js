@@ -155,7 +155,7 @@ function layoutPdf(o, { sizeCol, areaLabel, files = new Map() }, spots) {
       ['Subtotal', money(o.pre_tax_total)],
       [o.tax_exempt_effective ? 'Sales tax (exempt)' : `Sales tax (${num(o.tax_rate, 3)}%)`, money(o.tax_amount)],
       ['Total', money(o.grand_total)],
-      ...(Number(o.deposit_amount) ? [['Deposit received', `-${money(o.deposit_amount)}`], ['Balance due', money(o.grand_total - o.deposit_amount)]] : []),
+      ...require('./balance').balanceRows(o).map(([k, v]) => [k, v < 0 ? `-${money(-v)}` : money(v)]),
     ];
     const tx = left + width * 0.58;
     const tw = width * 0.42;

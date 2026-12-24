@@ -45,7 +45,9 @@ async function startWork(db, orderId) {
 // Ready, Completed, or out the door: no change waiting, every work order finished (a planned one
 // whose lines are all ticked Done or picked closes itself), not on credit hold, deposit paid.
 // tickAll: "It's all made": lines not ticked yet are ticked Done by this person first.
-async function finishChecks(db, orderId, who = 'CRM', { tickAll = false } = {}) {
+// leaving: the material goes to the customer (Completed, picked up or delivered, finding 19): every
+// bundle checked in Pack & check and the length check photos, whichever screen does it.
+async function finishChecks(db, orderId, who = 'CRM', { tickAll = false, leaving = false } = {}) {
   const o = await lock(db, orderId);
   const { rows: [co] } = await db.query("SELECT co_no FROM change_orders WHERE order_id = $1 AND status = 'open' LIMIT 1", [orderId]);
   if (co) throw new StatusError(`Change order CO-${co.co_no} is waiting for approval. Approve or withdraw it first.`);
@@ -75,8 +77,21 @@ async function finishChecks(db, orderId, who = 'CRM', { tickAll = false } = {}) 
     await WorkOrders.event(db, w.work_order_id, 'done', 'Every line ticked Done', who);
   }
   await gate(db, orderId, 'produce');
+  if (leaving) {
+    await require('./routes/labels').ensureBundles(orderId, db);
+    const { rows: [u] } = await db.query(`SELECT count(*)::int AS n, string_agg(DISTINCT oi.line_no::text, ', ') AS lines
+      FROM order_bundles b JOIN order_items oi USING (order_item_id) WHERE oi.order_id = $1 AND b.packed_at IS NULL`, [orderId]);
+    if (u.n) throw new StatusError(`${u.n} bundle${u.n === 1 ? ' isn\'t' : 's aren\'t'} checked in Pack & check (line ${u.lines}). Check them first.`);
+    const proof = require('./proof');
+    const missing = await proof.blockingPhotos(orderId, db);
+    if (missing.length) throw new StatusError(proof.missingText(missing));
+  }
   return o;
 }
+
+// Who may record material leaving (Completed, picked up, delivered): the same people the order
+// page's status box lets complete an order (finding 19).
+const canRelease = (can) => can('status') || can('production');
 
 // A change order that raises the total: credit and margin again, at the new total (inside the
 // approval, after the lines changed). An exception approved for the change order's total counts.
@@ -87,4 +102,4 @@ async function changeChecks(db, orderId) {
   if (left.length) throw new StatusError(left.map((p) => p.message).join(' '));
 }
 
-module.exports = { StatusError, startWork, finishChecks, changeChecks, lock };
+module.exports = { StatusError, startWork, finishChecks, changeChecks, lock, canRelease };

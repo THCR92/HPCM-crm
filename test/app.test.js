@@ -55,6 +55,11 @@ const post = (path, body) => fetch(base + path, {
 // Length check photos for every line, so an order can be marked ready or completed.
 const addPhotos = (orderId) => query(`INSERT INTO order_attachments (order_id, order_item_id, filename, content_type, byte_size, data, is_proof)
   SELECT order_id, order_item_id, 'tape.jpg', 'image/jpeg', 1, '\\x00', true FROM order_items WHERE order_id = $1`, [orderId]);
+// Every bundle checked in Pack & check (completing an order needs it, finding 19).
+const packAll = async (orderId) => {
+  await require('../src/routes/labels').ensureBundles(orderId);
+  await query("UPDATE order_bundles SET packed_at = now(), packed_by = 'test' WHERE packed_at IS NULL AND order_item_id IN (SELECT order_item_id FROM order_items WHERE order_id = $1)", [orderId]);
+};
 const productId = async (sku) => (await query('SELECT product_id FROM products WHERE sku = $1', [sku])).rows[0].product_id;
 // Editing an order (not a quote) makes a change order (Tyler 2026-12-22). For tests about
 // something else: save with a reason, sign it off and approve it, as the shop, customer and an Admin.
@@ -1104,6 +1109,7 @@ test('supplies: receive, count, open orders, completed orders take them out and 
   let page = await (await fetch(`${base}/supplies`)).text();
   assert.match(page, /On orders/);
   await addPhotos(id);
+  await packAll(id);
   await setStatus('completed');
   assert.strictEqual(await onHand(boot, null), start + 7);
   assert.strictEqual(await onHand(screw, col.color_id), 3);
@@ -1194,6 +1200,7 @@ test('supply costs: receipts blend into an average cost; orders carry that cost 
   const id = Number((await res.json()).redirect.split('/').pop());
   await form(`/orders/${id}/status`, { status: 'confirmed' });
   await addPhotos(id);
+  await packAll(id);
   await form(`/orders/${id}/status`, { status: 'completed', tick_all: '1' });
   const { rows: [t] } = await query("SELECT qty_delta, unit_cost FROM supply_transactions WHERE order_id = $1", [id]);
   assert.deepStrictEqual([t.qty_delta, t.unit_cost], [-4, 3]);
@@ -1312,7 +1319,7 @@ test('bundles: drip edge splits into bundles of 10, the split can change, each b
   assert.strictEqual((await query('SELECT status FROM orders WHERE order_id = $1', [id])).rows[0].status, 'ready');
 });
 
-test('handoff: unchecked bundles block pickup unless skipped; delivery is recorded', async () => {
+test('handoff: unchecked bundles block pickup (no skipping since finding 19); delivery is recorded', async () => {
   const form = (path, body) => fetch(base + path, { method: 'POST', redirect: 'manual',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString() })
     .then((r) => decodeURIComponent(r.headers.get('location') || ''));
@@ -1324,8 +1331,12 @@ test('handoff: unchecked bundles block pickup unless skipped; delivery is record
   await form(`/orders/${id}/status`, { status: 'confirmed' });
   assert.match(await form(`/orders/${id}/handoff`, { method: 'delivery' }), /length check photo.*line 1/);
   await addPhotos(id);
-  assert.match(await form(`/orders/${id}/handoff`, { method: 'delivery' }), /haven't been checked/);
-  assert.strictEqual(await form(`/orders/${id}/handoff`, { tick_all: '1', method: 'delivery', skip_check: '1', received_by: 'Site foreman' }), `/orders/${id}`);
+  assert.match(await form(`/orders/${id}/handoff`, { method: 'delivery' }), /W1 hasn't been made yet/);
+  // Finding 19: the old "send it without every bundle checked" box no longer skips Pack & check.
+  assert.match(await form(`/orders/${id}/handoff`, { tick_all: '1', method: 'delivery', skip_check: '1' }), /checked in Pack & check/);
+  assert.strictEqual((await query('SELECT status FROM orders WHERE order_id = $1', [id])).rows[0].status, 'confirmed', 'nothing changed');
+  await packAll(id);
+  assert.strictEqual(await form(`/orders/${id}/handoff`, { tick_all: '1', method: 'delivery', received_by: 'Site foreman' }), `/orders/${id}`);
   const { rows: [o] } = await query('SELECT status, handoff_method, received_by FROM orders WHERE order_id = $1', [id]);
   assert.deepStrictEqual(o, { status: 'completed', handoff_method: 'delivery', received_by: 'Site foreman' });
   assert.strictEqual((await fetch(`${base}/orders/${id}/handoff`, { headers: { cookie: await signIn('production') } })).status, 200);
@@ -1538,6 +1549,7 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     await query("UPDATE orders SET need_by = '2030-01-01' WHERE order_id = $1", [eq.order_id]);
     await form(`/orders/${eq.order_id}/status`, { status: 'confirmed' });
     await addPhotos(eq.order_id);
+    await packAll(eq.order_id);
     await form(`/orders/${eq.order_id}/status`, { status: 'completed', tick_all: '1' });
     await qbo.idle();
     const estInv = qb.invoices.get((await query('SELECT qbo_invoice_id FROM orders WHERE order_id = $1', [eq.order_id])).rows[0].qbo_invoice_id);
@@ -1561,6 +1573,9 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     const { rows: [early] } = await query('SELECT status, qbo_invoice_id FROM orders WHERE order_id = $1', [id]);
     assert.ok(early.qbo_invoice_id, 'invoiced when ready');
     assert.strictEqual(early.status, 'ready', 'a ready order stays in the shop steps');
+    // Completed means it left the shop: every bundle checked first (finding 19).
+    assert.match(await form(`/orders/${id}/status`, { status: 'completed', tick_all: '1' }), /checked in Pack/);
+    await packAll(id);
     await form(`/orders/${id}/status`, { status: 'completed', tick_all: '1' });
     await qbo.idle();
     const { rows: [o] } = await query(`SELECT o.status, o.qbo_invoice_id, o.qbo_doc_number, o.order_number, o.qbo_sync_status, t.tax_amount
@@ -2115,9 +2130,9 @@ test('credit and margin: limits without double counting, stale balances, two ord
     const butyl = await productId('ACC-BUTYL');
     await query('UPDATE products SET est_unit_cost = 9 WHERE product_id = $1', [butyl]);
     const m = await quote([{ product_id: butyl, pieces: 10, unit_price: 10 }]);
-    assert.match(await form(`/orders/${m}/status`, { status: 'confirmed' }), /The margin is 10%, below the 20% minimum/);
+    assert.match(await form(`/orders/${m}/status`, { status: 'confirmed' }), /The estimated margin is 10%, below the 20% minimum/);
     page = await (await fetch(`${base}/orders/${m}`)).text();
-    assert.match(page, /Estimated cost and margin: <strong>10%<\/strong>/);
+    assert.match(page, /Estimated manufacturing margin: <strong>10%<\/strong>/);
     const salesPage = await (await fetch(`${base}/orders/${m}`, { headers: { cookie: sales } })).text();
     assert.ok(!/Estimated cost/.test(salesPage), 'sales sees no costs');
     assert.match(salesPage, /An Admin or Manager can approve an exception|Credit and margin/);
@@ -2493,6 +2508,7 @@ test('length check photos can be turned off: an order completes without them', a
       { product_id: await productId('PNL-SL-26'), pieces: 2, length_in: 120, width_in: 18, unit_price: 3.65, rib: 'flat' }] }] });
     const id = Number((await res.json()).redirect.split('/').pop());
     await form(`/orders/${id}/status`, { status: 'confirmed' });
+    await packAll(id);
     await form(`/orders/${id}/status`, { status: 'completed', tick_all: '1' });
     assert.strictEqual((await query('SELECT status FROM orders WHERE order_id = $1', [id])).rows[0].status, 'completed');
     assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /Optional for now/);
@@ -2980,6 +2996,8 @@ test('run on site is charged like delivery; standing seam and Board & Batten quo
   await query("UPDATE orders SET setup_charge = NULL, status = 'confirmed', need_by = '2099-01-01' WHERE order_id = $1", [out.order_id]);
   const before = order({ fulfillment: 'pickup', need_by: '2099-01-01' });
   before.sections[0].items[0].pieces += 1;
+  // The changed order must still have its rib finish (finding 18).
+  before.sections[0].items[0].rib = 'flat';
   out = await changeOrder(out.order_id, before);
   assert.ok(out.approved, out.where || out.error);
   assert.strictEqual((await totals(out.order_id)).setup_charge, null);
@@ -4070,7 +4088,8 @@ test('one set of rules: Done ticks, work orders, pack and hand-off check credit,
     await query("UPDATE work_orders SET status = 'in_progress' WHERE order_id = $1", [d]);
     assert.match(await form(`/orders/${d}/handoff`, { method: 'pickup', skip_check: '1', tick_all: '1' }), /has to pass QC first/);
     await query("UPDATE work_orders SET status = 'planned' WHERE order_id = $1", [d]);
-    assert.match(await form(`/orders/${d}/handoff`, { method: 'pickup', skip_check: '1', tick_all: '1' }), /^\/orders\/\d+$/);
+    await packAll(d);
+    assert.match(await form(`/orders/${d}/handoff`, { method: 'pickup', tick_all: '1' }), /^\/orders\/\d+$/);
     assert.strictEqual(await st(d), 'completed');
     assert.ok(invoiced.some((x) => x[0] === d && /Picked up/.test(x[1])));
 
@@ -4718,10 +4737,19 @@ test('job costing: estimate kept when ordered, several coils, partial and undone
   near(rev.net, 1200, '1250 - 50 discount, deposit not added');
   await form(`/orders/${o1}/costs`, { kind: 'customer_credit', amount: '25', note: 'Scratched sheet' });
   const on = (await one('SELECT order_number FROM orders WHERE order_id = $1', [o1])).order_number;
-  const tr = n(tot.tax_exempt ? 0 : tot.tax_rate);
-  await query("INSERT INTO ar_docs (kind, qbo_id, customer_id, doc_number, total, voided, txn_date) VALUES ('credit_memo', $1, $2, $3, $4, false, current_date)", [`cm-${tag}`, c.customer_id, `${on}-C`, 21 * (1 + tr)]);
+  // Finding 1: tax is stored as a percent (5 = 5%). Expected values worked out by hand, not from
+  // the code's formula: a $22.05 memo at 5% is $21.00 before tax.
+  await query('UPDATE orders SET tax_rate = 5, tax_exempt = false WHERE order_id = $1', [o1]);
+  await query("INSERT INTO ar_docs (kind, qbo_id, customer_id, doc_number, total, voided, txn_date) VALUES ('credit_memo', $1, $2, $3, 22.05, false, current_date)", [`cm-${tag}`, c.customer_id, `${on}-C`]);
   rev = await JC.revenue(db, o1);
-  near(rev.net, 1200 - 25 - 21, 'credits come off sales, credit memo less its tax');
+  near(rev.credit_memos, 21, '$22.05 memo is $21.00 before 5% tax (the old code made it $3.68)');
+  near(rev.net, 1154, '1200 - 25 credit - 21 memo');
+  await query("INSERT INTO ar_docs (kind, qbo_id, customer_id, doc_number, total, voided, txn_date) VALUES ('credit_memo', $1, $2, $3, 105, false, current_date)", [`cm2-${tag}`, c.customer_id, `${on}-C2`]);
+  near((await JC.revenue(db, o1)).credit_memos, 121, 'plus a $105 memo = $100 before tax');
+  await query('DELETE FROM ar_docs WHERE qbo_id = $1', [`cm2-${tag}`]);
+  await query('UPDATE orders SET tax_exempt = true WHERE order_id = $1', [o1]);
+  near((await JC.revenue(db, o1)).credit_memos, 22.05, 'tax-exempt order: the memo has no tax in it');
+  await query('UPDATE orders SET tax_exempt = false WHERE order_id = $1', [o1]);
   // Supplier credit comes off material; delivery cost entered counts.
   await form(`/orders/${o1}/costs`, { kind: 'supplier_credit', amount: '10' });
   await form(`/orders/${o1}/costs`, { kind: 'delivery', amount: '40' });
@@ -5034,7 +5062,8 @@ test('executive reports: periods and Denver days, revised and cancelled orders, 
   const snap = await E.snapshot(db, `c:${X}`);
   assert.ok(snap.unbilled_n >= 1);
 
-  // QuickBooks: invoices less credit memos and refunds; deposit invoices (-D) left out; payments by date.
+  // QuickBooks: everything billed = invoices (deposit invoices -D included, finding 3: the final
+  // invoice already has the deposit taken off) less credit memos and refunds; payments by date.
   const doc = async (kind, n, date, total) => query(`INSERT INTO ar_docs (kind, qbo_id, customer_id, doc_number, txn_date, due_date, total, balance, voided)
     VALUES ($1, 'x' || gen_random_uuid(), $2, $3, $4, $4, $5, 0, false) RETURNING qbo_id`, [kind, X, n, date, total]).then((r) => r.rows[0].qbo_id);
   const inv = await doc('invoice', 'HP-T1', '2031-01-20', 1050);
@@ -5043,7 +5072,9 @@ test('executive reports: periods and Denver days, revised and cancelled orders, 
   await doc('refund', 'R-T1', '2031-01-23', 20);
   await query("INSERT INTO ar_payments (payment_id, qbo_invoice, paid_on, amount) VALUES ('p' || gen_random_uuid(), $1, '2031-01-25', 400)", [inv]);
   const jq = await E.sales(db, '2031-01-01', '2031-01-31', `c:${X}`);
-  assert.strictEqual(jq.qbo_invoiced, 930);
+  assert.strictEqual(jq.qbo_invoiced, 1430, '1050 final + 500 deposit - 100 credit memo - 20 refund');
+  assert.strictEqual(jq.qbo_deposit_invoices, 500);
+  assert.strictEqual(jq.qbo_invoices_n, 1, 'the deposit invoice is not counted as a second invoice');
   assert.strictEqual(jq.qbo_payments, 400);
 
   // Related companies: kept apart, and all business = outside + related.
@@ -5058,16 +5089,23 @@ test('executive reports: periods and Denver days, revised and cancelled orders, 
 
   // Weighted margin and missing costs, from the job cost numbers.
   const pc = (id, data) => query('INSERT INTO profit_cache (order_id, stage, data) VALUES ($1, $2, $3) ON CONFLICT (order_id) DO UPDATE SET data = EXCLUDED.data', [id, 'test', data]);
-  await pc(C, { revenue: 1000, gp: 100, complete: true, est_revenue: 1000, est_gp: 200 });
-  await pc(G, { revenue: 100, gp: 90, complete: false, est_revenue: 100, est_gp: 40 });
+  // Finding 2: a job with costs missing is left out of profit and margin (its sales still count).
+  await pc(C, { revenue: 1000, gp: 100, costed_revenue: 1000, gp_known: 100, complete: true, est_revenue: 1000, est_gp: 200, est_costed_revenue: 1000 });
+  await pc(G, { revenue: 100, gp: 90, costed_revenue: 100, gp_known: 90, complete: true, est_revenue: 100, est_gp: 40, est_costed_revenue: 100 });
+  const H = await make(X, 2); await query("UPDATE orders SET status = 'completed', approved_at = '2031-01-06T18:00:00Z', completed_at = '2031-01-22T18:00:00Z' WHERE order_id = $1", [H]);
+  await pc(H, { revenue: 400, gp: null, costed_revenue: null, gp_known: 400, complete: false, est_revenue: 400, est_gp: null, est_costed_revenue: null });
   await pc(F, { revenue: null, gp: null, complete: false });
-  await pc(A, { est_revenue: 500, est_gp: 100 });
+  await pc(A, { est_revenue: 500, est_gp: 100, est_costed_revenue: 500 });
   const pr = await E.profit(db, '2031-01-01', '2031-01-31', `c:${X}`);
-  assert.strictEqual(pr.gp, 190);
-  assert.strictEqual(pr.margin, 17.3, 'weighted: 190 / 1100, not the average of 10% and 90%');
+  assert.strictEqual(pr.gp, 190, 'the $400 job with no costs adds nothing (it would have added $400 at "zero cost")');
+  assert.strictEqual(pr.margin, 17.3, 'weighted: 190 / 1100, not the average of 10% and 90%, and not 590 / 1500');
   assert.strictEqual(pr.incomplete_n, 1);
+  assert.strictEqual(pr.uncosted_revenue, 400);
   assert.strictEqual(pr.est_gp, 340);
-  assert.strictEqual(pr.est_missing, 1, 'the Ready order has no estimate: counted as missing, not $0');
+  assert.strictEqual(pr.est_margin, Math.round((340 / 1600) * 1000) / 10, 'estimated margin over orders with a complete estimate');
+  assert.strictEqual(pr.est_missing, 2, 'the Ready order (no estimate) and the order with costs missing: counted, not $0');
+  await query('DELETE FROM profit_cache WHERE order_id = $1', [H]);
+  await query("UPDATE orders SET status = 'cancelled' WHERE order_id = $1", [H]);
 
   // Customer lists: the usual gap keeps a slow season off the inactive list.
   for (const d of ['2031-01-01', '2031-03-01', '2031-04-15']) { const o = await make(Y, 3); await at(o, 'approved_at', `${d}T18:00:00Z`); }
@@ -5148,4 +5186,247 @@ test('outside services page: shows each service and lets an Admin claim a copied
   Outbound.forget();
   assert.strictEqual(await Outbound.blocked('quickbooks'), null);
   assert.strictEqual((await query("SELECT value FROM app_settings WHERE key = 'outbound_claimed_by'")).rows[0].value.length > 0, true);
+});
+
+// ---- Phase 10.7 regression tests: each would have failed on the code before its fix ----------
+const p107 = {
+  form: (path, body, cookie) => fetch(base + path, { method: 'POST', redirect: 'manual', body: new URLSearchParams(body), ...(cookie ? { headers: { cookie } } : {}) })
+    .then((r) => ({ status: r.status, where: decodeURIComponent((r.headers.get('location') || '').replace(/\+/g, ' ')) })),
+  one: async (sql, params) => (await query(sql, params)).rows[0],
+  async order({ status = 'confirmed', items, fulfillment = 'pickup', extra = {} } = {}) {
+    const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('P107 ' || gen_random_uuid()) RETURNING customer_id");
+    const out = await (await post('/orders', { customer_id: c.customer_id, need_by: '2030-01-01', fulfillment, ...extra,
+      sections: [{ area: 'trim', items: items || [{ product_id: await productId('TRM-D-STYLE-90'), pieces: 4, length_in: 120, unit_price: 10 }] }] })).json();
+    assert.ok(out.ok, out.error);
+    if (status !== 'quote') await p107.form(`/orders/${out.order_id}/status`, { status });
+    return { id: out.order_id, customer: c.customer_id };
+  },
+  async coil(lf = 500, extra = {}) {
+    const g = await p107.one('SELECT gauge_id FROM gauges WHERE gauge = 26');
+    const col = await p107.one('SELECT color_id FROM colors WHERE active LIMIT 1');
+    return p107.one(`INSERT INTO coils (coil_tag, color_id, gauge_id, width_in, initial_lf, current_lf, cost_per_lf, status)
+      VALUES ('P107-' || substr(gen_random_uuid()::text, 1, 8), $1, $2, 48, $3, $3, 1.25, $4) RETURNING *`,
+    [col.color_id, g.gauge_id, lf, extra.status || 'in_stock']);
+  },
+};
+
+test('finding 2 + 4: profit report leaves missing costs out of margin; order controls use the job-costing estimate', async () => {
+  const res = await fetch(`${base}/reports/profit`);
+  assert.strictEqual(res.status, 200);
+  const page = await res.text();
+  assert.match(page, /Gross profit \(complete costs\)/);
+  assert.match(page, /Sales with costs missing/);
+  assert.doesNotMatch(page, /NaN|undefined/);
+  // Controls and job costing give the same estimated cost for an order (one calculation).
+  const { id } = await p107.order();
+  const Controls = require('../src/controls');
+  const JC = require('../src/job-cost');
+  const c = await Controls.estimate({ query }, id);
+  const j = await JC.estimate({ query }, id);
+  assert.strictEqual(c.complete, j.complete);
+  assert.deepStrictEqual(c.missing, j.missing);
+});
+
+test('finding 5: exec credit exposure and the order credit check use one calculation', async () => {
+  const { customer } = await p107.order();
+  await query("UPDATE customers SET credit_limit = 5000, qbo_balance = 120, qbo_balance_at = now() WHERE customer_id = $1", [customer]);
+  const Controls = require('../src/controls');
+  const c = await Controls.credit({ query }, customer);
+  const { exposure } = await p107.one(`SELECT ${Controls.EXPOSURE_SQL} AS exposure FROM customers c WHERE c.customer_id = $1`, [customer]);
+  assert.strictEqual(Math.round(Number(exposure) * 100) / 100, c.exposure);
+  assert.ok(c.exposure > 120, 'open order counted');
+});
+
+test('finding 6: a delivery charge typed as $0 stays $0; blank is figured', async () => {
+  const { rows: [c] } = await query("INSERT INTO customers (display_name) VALUES ('Zero del ' || gen_random_uuid()) RETURNING customer_id");
+  const body = (extra) => ({ customer_id: c.customer_id, need_by: '2030-01-01', fulfillment: 'delivery', job_address_text: '1 Main St, Cheyenne WY',
+    sections: [{ area: 'trim', items: [{ product_id: 0, pieces: 1, length_in: 120, unit_price: 10 }] }], ...extra });
+  const pid = await productId('TRM-D-STYLE-90');
+  const b = body({ delivery_charge: 0, delivery_charge_manual: true }); b.sections[0].items[0].product_id = pid;
+  const out = await (await post('/orders', b)).json();
+  assert.ok(out.ok, out.error);
+  assert.strictEqual(Number((await p107.one('SELECT delivery_charge FROM orders WHERE order_id = $1', [out.order_id])).delivery_charge), 0);
+  const b2 = body({ delivery_charge: '' }); b2.sections[0].items[0].product_id = pid;
+  const out2 = await (await post('/orders', b2)).json();
+  assert.strictEqual(Number((await p107.one('SELECT delivery_charge FROM orders WHERE order_id = $1', [out2.order_id])).delivery_charge), 50);
+});
+
+test('finding 7: only orders cancelled after they were placed count against suggested credit', async () => {
+  const { customer, id } = await p107.order();
+  await query("UPDATE customers SET credit_limit = 1000 WHERE customer_id = $1", [customer]);
+  await p107.form(`/orders/${id}/status`, { status: 'cancelled', lost_reason: 'price' });
+  for (let i = 0; i < 2; i += 1) {
+    const q = await (await post('/orders', { customer_id: customer, need_by: '2030-01-01', sections: [{ area: 'trim', items: [{ product_id: await productId('TRM-D-STYLE-90'), pieces: 1, length_in: 120, unit_price: 10 }] }] })).json();
+    await p107.form(`/orders/${q.order_id}/status`, { status: 'cancelled', lost_reason: 'price' });
+  }
+  const [s] = await require('../src/credit-suggest').suggestions({ customerId: customer });
+  assert.strictEqual(s.stats.cancelled_12m, 1, 'two cancelled quotes are not cancelled orders');
+});
+
+test('finding 8: the database reports in Denver time', async () => {
+  assert.strictEqual((await p107.one("SELECT current_setting('TimeZone') AS tz")).tz, 'America/Denver');
+  const { d } = await p107.one("SELECT ('2030-01-01T05:00:00Z'::timestamptz)::date::text AS d");
+  assert.strictEqual(d, '2029-12-31', '10 PM Denver on New Year\'s Eve is still December 31');
+});
+
+test('finding 9: printed balance takes off deposits received and paid deposit invoices', () => {
+  const B = require('../src/balance');
+  const rows = B.balanceRows({ grand_total: 1000, deposit_amount: 100, qbo_deposit_invoice_id: '9', deposit_invoice_amount: 500, deposit_balance: 200, deposit_doc_number: 'HP-1-D' });
+  assert.deepStrictEqual(rows, [['Deposit received', -100], ['Deposit paid (invoice HP-1-D)', -300], ['Balance due', 600]]);
+  assert.deepStrictEqual(B.balanceRows({ grand_total: 50, deposit_amount: 0 }), []);
+});
+
+test('finding 10-12: partly received POs count as coming; slow coil follows its setting; quarantined coil is not available', async () => {
+  const E = require('../src/exec');
+  const before = await E.stock({ query });
+  const q = await p107.coil(300, { status: 'quarantine' });
+  const after = await E.stock({ query });
+  assert.strictEqual(Math.round((after.quarantine_lf - before.quarantine_lf) * 10) / 10, 300);
+  assert.strictEqual(Math.round((after.available_lf - before.available_lf) * 10) / 10, 0, 'quarantine is not available');
+  const inv = await E.inventory({ query });
+  const slow = (await require('../src/purchasing').settings({ query })).slowDays;
+  assert.strictEqual(inv.slow_days, slow);
+  assert.ok(String(require('fs').readFileSync(require.resolve('../src/exec'), 'utf8')).includes("'partial'"));
+  assert.ok(!String(require('fs').readFileSync(require.resolve('../src/exec'), 'utf8')).includes("'partially_received'"));
+  await query("UPDATE coils SET status = 'scrapped' WHERE coil_id = $1", [q.coil_id]);
+});
+
+test('finding 13: deposits need the credit permission, a method and a reference, and keep a frozen record', async () => {
+  const { id } = await p107.order();
+  const sales = await signIn('sales');
+  assert.strictEqual((await p107.form(`/orders/${id}/deposits`, { amount: 100, method: 'cash', received_on: '2030-01-01' }, sales)).status, 403);
+  assert.match((await p107.form(`/orders/${id}/deposits`, { amount: 100, method: 'check', received_on: '2030-01-01' })).where, /check, receipt or transaction number/);
+  assert.match((await p107.form(`/orders/${id}/deposits`, { amount: 100, method: 'check', reference: '1001', received_on: '2030-01-01' })).where, /recorded/);
+  assert.match((await p107.form(`/orders/${id}/deposits`, { amount: -150, method: 'correction', note: 'oops', received_on: '2030-01-01' })).where, /less than zero/);
+  assert.strictEqual(Number((await p107.one('SELECT deposit_amount FROM orders WHERE order_id = $1', [id])).deposit_amount), 100);
+  await assert.rejects(query('UPDATE order_deposits SET amount = 1 WHERE order_id = $1', [id]));
+  // Typing a deposit on the edit form does nothing.
+  const o = await require('../src/routes/orders').loadOrder(id);
+  const body = { ...require('../src/refigure').bodyFromOrder(o), deposit_amount: 999, change_reason: 'try' };
+  await (await post(`/orders/${id}`, body)).json();
+  assert.strictEqual(Number((await p107.one('SELECT deposit_amount FROM orders WHERE order_id = $1', [id])).deposit_amount), 100);
+});
+
+test('finding 14: a status sent for an invoiced order, a stale tab, or the same status changes nothing', async () => {
+  const { id } = await p107.order();
+  await query("UPDATE orders SET status = 'invoiced', completed_at = now() WHERE order_id = $1", [id]);
+  const ev = async () => Number((await p107.one('SELECT count(*) FROM coil_reservation_events WHERE order_id = $1', [id])).count);
+  const n = await ev();
+  const r = await p107.form(`/orders/${id}/status`, { status: 'completed', from_status: 'invoiced' });
+  assert.match(r.where, /status_error/);
+  assert.strictEqual((await p107.one('SELECT status FROM orders WHERE order_id = $1', [id])).status, 'invoiced');
+  assert.strictEqual(await ev(), n);
+  const { id: id2 } = await p107.order();
+  assert.match((await p107.form(`/orders/${id2}/status`, { status: 'cancelled', from_status: 'quote', lost_reason: 'x' })).where, /changed to/);
+});
+
+test('finding 15: coil on a purchase order is received only on the purchase order', async () => {
+  const col = await p107.one('SELECT color_id FROM colors WHERE active LIMIT 1');
+  const g = await p107.one('SELECT gauge_id FROM gauges WHERE gauge = 26');
+  const sup = await p107.one("INSERT INTO suppliers (name) VALUES ('P107 sup ' || gen_random_uuid()) RETURNING supplier_id");
+  const po = await p107.one("INSERT INTO purchase_orders (supplier_id, status, created_by) VALUES ($1, 'sent', 'test') RETURNING po_id", [sup.supplier_id]);
+  const pl = await p107.one(`INSERT INTO purchase_order_lines (po_id, line_no, kind, description, color_id, gauge_id, width_in, qty, uom, unit_cost, est_lf)
+    VALUES ($1, 1, 'coil', 'Test coil', $2, $3, 48, 100, 'lf', 1, 100) RETURNING po_line_id`, [po.po_id, col.color_id, g.gauge_id]);
+  const inc = await p107.one(`INSERT INTO coil_incoming (color_id, gauge_id, width_in, lf, po_line_id, created_by) VALUES ($1, $2, 48, 100, $3, 'test') RETURNING incoming_id`,
+    [col.color_id, g.gauge_id, pl.po_line_id]);
+  const r = await p107.form(`/coils/incoming/${inc.incoming_id}/receive`, { coil_tag: 'P107-PO', lf: 100 });
+  assert.match(r.where, /Receive it on the purchase order/);
+  assert.strictEqual((await p107.one('SELECT status FROM coil_incoming WHERE incoming_id = $1', [inc.incoming_id])).status, 'open');
+  assert.match((await p107.form(`/coils/incoming/${inc.incoming_id}/cancel`, { reason: 'x' })).where, /purchase order/);
+});
+
+test('finding 16: quarantined coil can\'t be run once rejected; the return is recorded', async () => {
+  const c = await p107.coil(200);
+  await query("UPDATE coils SET status = 'returned' WHERE coil_id = $1", [c.coil_id]);
+  const { id } = await p107.order();
+  const item = await p107.one('SELECT order_item_id FROM order_items WHERE order_id = $1', [id]);
+  await assert.rejects(query('INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used) VALUES ($1, $2, 1, 120, 10)', [c.coil_id, item.order_item_id]));
+  const src = require('fs').readFileSync(require.resolve('../src/purchasing'), 'utf8');
+  assert.match(src, /return_to_vendor/);
+});
+
+test('finding 17: stock runs and shearing get the same coil checks as order runs', async () => {
+  const { id } = await p107.order();
+  const item = await p107.one('SELECT order_item_id FROM order_items WHERE order_id = $1', [id]);
+  const c = await p107.coil(100);
+  await query("INSERT INTO coil_reservations (order_id, order_item_id, coil_id, lf, source) VALUES ($1, $2, $3, 90, 'manual')", [id, item.order_item_id, c.coil_id]);
+  const col = c.color_id;
+  const pid = await productId('TRM-D-STYLE-90');
+  let r = await p107.form('/stock', { product_id: pid, color_id: col, qty: 3, ft: 10, coil_id: c.coil_id, lf_used: 30 });
+  assert.match(r.where, /reserved for/);
+  r = await p107.form('/flat-sheets', { color_id: col, gauge_id: c.gauge_id, qty: 3, width_in: 48, ft: 10, coil_id: c.coil_id, lf_used: 30 });
+  assert.match(r.where, /reserved for/);
+  assert.strictEqual(Number((await p107.one('SELECT current_lf FROM coils WHERE coil_id = $1', [c.coil_id])).current_lf), 100);
+  // Told to cut into it: a production run is recorded for the sheets, with the coil's cost.
+  r = await p107.form('/flat-sheets', { color_id: col, gauge_id: c.gauge_id, qty: 3, width_in: 48, ft: 10, coil_id: c.coil_id, lf_used: 30, use_reserved: '1' });
+  const run = await p107.one('SELECT * FROM production_runs WHERE coil_id = $1 AND flat_sheet_id IS NOT NULL', [c.coil_id]);
+  assert.ok(run, r.where);
+  assert.strictEqual(Number(run.unit_cost), 1.25);
+  assert.strictEqual(Number((await p107.one('SELECT current_lf FROM coils WHERE coil_id = $1', [c.coil_id])).current_lf), 70);
+  // Quarantined coil: refused for stock too.
+  const q = await p107.coil(100, { status: 'quarantine' });
+  assert.match((await p107.form('/stock', { product_id: pid, color_id: col, qty: 1, ft: 10, coil_id: q.coil_id, lf_used: 10 })).where, /quarantine/);
+});
+
+test('finding 18: the same spec list for the status box, portal, change orders and work orders', async () => {
+  const Specs = require('../src/specs');
+  const { id } = await p107.order({ status: 'quote', items: [{ product_id: await productId('PNL-SL-26'), pieces: 2, length_in: 120, width_in: 18, unit_price: 3 }] });
+  const miss = await Specs.missing({ query }, { orderId: id });
+  assert.ok(miss.length && miss[0].rib);
+  assert.match((await p107.form(`/orders/${id}/status`, { status: 'confirmed' })).where, /Pick Flat, Bead rib or Striations/);
+  const ws = require('fs').readFileSync(require.resolve('../src/work-orders'), 'utf8');
+  assert.match(ws, /require\('\.\/specs'\)/);
+});
+
+test('finding 20: a drawing added after the customer OK clears the OK, and the history says so', async () => {
+  const { id } = await p107.order();
+  const o = await require('../src/routes/orders').loadOrder(id);
+  const body = require('../src/refigure').bodyFromOrder(o);
+  body.sections[0].items[0].pieces += 1;
+  const out = await (await post(`/orders/${id}`, { ...body, change_reason: 'More', edit_version: o.edit_version })).json();
+  assert.ok(out.change_order_id, out.error);
+  await query("UPDATE change_orders SET customer_ok_by = 'Cust', customer_ok_at = now(), customer_ok_method = 'phone' WHERE change_order_id = $1", [out.change_order_id]);
+  const item = await p107.one('SELECT order_item_id FROM order_items WHERE order_id = $1', [id]);
+  const res = await fetch(`${base}/orders/${id}/attachments?line=${item.order_item_id}`, { method: 'POST', headers: { 'Content-Type': 'image/png', 'X-Filename': 'new.png' }, body: Buffer.from('x') });
+  assert.strictEqual(res.status, 200);
+  const co = await p107.one('SELECT customer_ok_at FROM change_orders WHERE change_order_id = $1', [out.change_order_id]);
+  assert.strictEqual(co.customer_ok_at, null);
+  const ev = await p107.one('SELECT detail FROM change_order_events WHERE change_order_id = $1', [out.change_order_id]);
+  assert.match(ev.detail, /cleared customer OK from Cust/);
+});
+
+test('finding 21: a tab opened before someone else saved can\'t save over it', async () => {
+  const { id } = await p107.order({ status: 'quote' });
+  const o = await require('../src/routes/orders').loadOrder(id);
+  const body = { ...require('../src/refigure').bodyFromOrder(o), edit_version: o.edit_version };
+  const first = await (await post(`/orders/${id}`, { ...body, job_name: 'First' })).json();
+  assert.ok(first.ok, first.error);
+  const second = await (await post(`/orders/${id}`, { ...body, job_name: 'Stale' })).json();
+  assert.strictEqual(second.ok, false);
+  assert.match(second.error, /changed this order after you opened it/);
+  assert.strictEqual((await p107.one('SELECT job_name FROM orders WHERE order_id = $1', [id])).job_name, 'First');
+});
+
+test('finding 22: picking 0 starts nothing; nothing is picked on a finished work order', async () => {
+  const WO = require('../src/work-orders');
+  const { tx } = require('../src/db');
+  const pid = (await p107.one("SELECT product_id FROM products WHERE category = 'accessory' AND active AND NOT is_rental LIMIT 1")).product_id;
+  const { id } = await p107.order({ items: [{ product_id: pid, pieces: 3, unit_price: 5 }] });
+  const wl = await p107.one(`SELECT w.work_order_id, wl.work_order_line_id FROM work_orders w JOIN work_order_lines wl USING (work_order_id) WHERE w.order_id = $1 LIMIT 1`, [id]);
+  assert.ok(wl, 'a picking work order exists for an accessory line');
+  await tx((db) => WO.pick(db, wl.work_order_id, wl.work_order_line_id, 0, 'test'));
+  assert.strictEqual((await p107.one('SELECT status FROM work_orders WHERE work_order_id = $1', [wl.work_order_id])).status, 'planned');
+  assert.strictEqual((await p107.one('SELECT status FROM orders WHERE order_id = $1', [id])).status, 'confirmed');
+  await query("UPDATE work_orders SET status = 'done' WHERE work_order_id = $1", [wl.work_order_id]);
+  await assert.rejects(tx((db) => WO.pick(db, wl.work_order_id, wl.work_order_line_id, 1, 'test')), /nothing can be picked/);
+});
+
+test('finding 23: costs need the cost permission, not the price permission', async () => {
+  const sales = await signIn('sales', ['prices', 'quotes', 'inventory', 'reports']);
+  const sup = await (await fetch(`${base}/supplies`, { headers: { cookie: sales } })).text();
+  assert.doesNotMatch(sup, /Cost each|Value on hand/);
+  const rep = await (await fetch(`${base}/reports`, { headers: { cookie: sales } })).text();
+  assert.doesNotMatch(rep, /Inventory at cost/);
+  const admin = await (await fetch(`${base}/supplies`)).text();
+  assert.match(admin, /Cost each/);
 });

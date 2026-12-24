@@ -435,6 +435,8 @@ const shortMoney = (v, axis) => {
 router.get('/reports', need('reports'), async (req, res) => {
   const range = pickRange(req.query);
   const prices = can('prices');
+  // What things cost the shop (coil, supplies, tools) needs the cost permission (finding 23).
+  const costs = can('costs');
   const qs = range.preset ? `range=${range.preset}` : `from=${range.from}&to=${range.to}`;
   const [cur, prev, now, tr, cust, col, prof, gau, cat, top, tm, lostRows, typ, ful, ops, coil, lateRows, stk, rec, sup, val] = await Promise.all([
     headline(range.from, range.to), headline(range.prevFrom, range.prevTo), snapshot(), trend(range),
@@ -629,7 +631,7 @@ router.get('/reports', need('reports'), async (req, res) => {
     if (!t) return res.status(404).send('Unknown report');
     res.set('Content-Type', 'text/csv; charset=utf-8');
     res.set('Content-Disposition', `attachment; filename="hpcm-${t.id}-${range.from}-to-${range.to}.csv"`);
-    return res.send(csv(t, prices));
+    return res.send(csv(t, ['coil', 'stock', 'received', 'supplies'].includes(req.query.csv) ? costs : prices));
   }
 
   const trendRows = N(tr, ['quotes_n', 'quoted', 'sold_n', 'sold', 'lf_run']);
@@ -724,18 +726,18 @@ router.get('/reports', need('reports'), async (req, res) => {
     </div>
     ${table(tables.late, prices)}
     ${table(tables.operators, prices)}
-    ${table(tables.coil, prices)}
+    ${table(tables.coil, costs)}
 
     <h2 id="inventory">Inventory</h2>
-    ${prices ? html`<div class="rtiles" style="margin-bottom:1rem">
+    ${costs ? html`<div class="rtiles" style="margin-bottom:1rem">
       ${tile(money(Number(val.coils) + Number(val.supplies) + Number(val.tools)), 'Inventory at cost', { sub: 'coil, supplies and tools on hand now' })}
       ${tile(money(val.coils), 'Coil', { sub: Number(val.coils_uncosted) ? `${val.coils_uncosted} coils have no cost entered` : '' })}
       ${tile(money(val.supplies), 'Supplies', { sub: Number(val.supplies_uncosted) ? `${val.supplies_uncosted} items have no cost entered` : '' })}
       ${tile(money(val.tools), 'Tools', { sub: 'at purchase cost' })}
     </div>` : ''}
-    ${table(tables.stock, prices)}
-    ${table(tables.received, prices)}
-    ${table(tables.supplies, prices)}
+    ${table(tables.stock, costs)}
+    ${table(tables.received, costs)}
+    ${table(tables.supplies, costs)}
     `,
   }));
 });

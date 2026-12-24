@@ -134,13 +134,13 @@ router.get('/exec', need('executive', 'bizdev'), async (req, res) => {
     sales: html`<section><h2>Sales</h2><div class="kpis">
       ${kpi('Confirmed sales', now.confirmed, { prev: prev.confirmed, ly: ly.confirmed, note: `${now.confirmed_n} orders made`, source: 'CRM' })}
       ${kpi('Invoiced (orders completed)', now.invoiced, { prev: prev.invoiced, ly: ly.invoiced, note: `${now.invoiced_n} orders, before tax, less credits`, source: 'CRM' })}
-      ${kpi('Invoiced in QuickBooks', now.qbo_invoiced, { prev: prev.qbo_invoiced, ly: ly.qbo_invoiced, note: 'With tax, less credit memos and refunds, no deposits', source: 'QuickBooks' })}
+      ${kpi('Invoiced in QuickBooks', now.qbo_invoiced, { prev: prev.qbo_invoiced, ly: ly.qbo_invoiced, note: `With tax; deposit invoices included (${money(now.qbo_deposit_invoices)}), less credit memos and refunds`, source: 'QuickBooks' })}
       ${kpi('Payments received', now.qbo_payments, { prev: prev.qbo_payments, ly: ly.qbo_payments, source: 'QuickBooks' })}
       ${kpi('Quotes written', now.quoted, { prev: prev.quoted, ly: ly.quoted, note: `${now.quoted_n} quotes`, source: 'CRM' })}
     </div>${trend('Confirmed sales by month (lighter = this month so far)', months)}</section>`,
     profit: pr ? html`<section><h2>Gross profit</h2><div class="kpis">
-      ${kpi('Estimated gross profit (orders made)', pr[0].est_gp, { prev: pr[1].est_gp, ly: pr[2].est_gp, note: `Margin ${pct(pr[0].est_margin)}${pr[0].est_missing ? `; ${pr[0].est_missing} orders without an estimate` : ''}`, source: 'CRM' })}
-      ${kpi('Actual gross profit (orders completed)', pr[0].gp, { prev: pr[1].gp, ly: pr[2].gp, note: `${pr[0].done_n} orders${pr[0].incomplete_n ? `, ${pr[0].incomplete_n} with costs not complete` : ''}`, source: 'CRM' })}
+      ${kpi('Estimated gross profit (orders made)', pr[0].est_gp, { prev: pr[1].est_gp, ly: pr[2].est_gp, note: `Margin ${pct(pr[0].est_margin)}${pr[0].est_missing ? `; ${pr[0].est_missing} orders with costs missing are left out` : ''}`, source: 'CRM' })}
+      ${kpi('Actual gross profit (orders completed)', pr[0].gp, { prev: pr[1].gp, ly: pr[2].gp, note: `Margin ${pct(pr[0].margin)} on ${pr[0].done_n - pr[0].incomplete_n} of ${pr[0].done_n} orders${pr[0].incomplete_n ? `; ${pr[0].incomplete_n} with costs missing left out (${money(pr[0].uncosted_revenue)} sales)` : ''}`, source: 'CRM' })}
       ${kpi('Gross margin (actual, weighted)', pr[0].margin, { prev: pr[1].margin, ly: pr[2].margin, fmt: pct })}
       ${kpi('Jobs losing money', pr[0].negative_n, { fmt: (v) => String(v), note: 'Completed in the period' })}
     </div><p class="small muted">From the job cost numbers. Not a profit and loss statement: overhead not on jobs, and accounting entries made only in QuickBooks, aren't in it.</p></section>` : '',
@@ -447,7 +447,7 @@ router.get('/exec/inventory', need('executive'), async (req, res) => {
   const tables = { aging: T(agingCols, inv.aging), slow: T(slowCols, inv.slow), below: T(belowCols, inv.below_list), suppliers: T(supCols, inv.suppliers), trend: T(trendCols, inv.price_trend) };
   await page(req, res, { title: 'Inventory and purchasing', active: '/exec/inventory', filters: '', tables, body: html`
     <div class="kpis">${c ? kpi('Inventory value', inv.inventory_value, { note: `Coil ${money(inv.coil_value)} (quarantined ${money(inv.quarantine_value)}), supplies ${money(inv.supply_value)}` }) : ''}
-      ${kpi('Coil on hand', inv.coil_lf, { fmt: (v) => `${num(v, 0)} ft` })}${kpi('Reserved for orders', inv.reserved_lf, { fmt: (v) => `${num(v, 0)} ft` })}${kpi('Available to promise', inv.available_lf, { fmt: (v) => `${num(v, 0)} ft` })}
+      ${kpi('Coil on hand', inv.coil_lf, { fmt: (v) => `${num(v, 0)} ft` })}${kpi('Reserved for orders', inv.reserved_lf, { fmt: (v) => `${num(v, 0)} ft` })}${kpi('Available to promise', inv.available_lf, { fmt: (v) => `${num(v, 0)} ft`, note: inv.quarantine_lf ? `Not counting ${num(inv.quarantine_lf, 0)} ft in quarantine` : '' })}
       ${kpi('Coming in (on POs)', inv.incoming_lf, { fmt: (v) => `${num(v, 0)} ft`, note: `${num(inv.on_incoming_lf, 0)} ft already promised to orders` })}
       ${kpi('Turnover (coil, last 12 months)', inv.turnover, { fmt: (v) => (v === null ? '—' : `${v}×`), note: 'Coil cost used ÷ coil value now' })}
       ${kpi('Days of supply', inv.days_supply, { fmt: (v) => (v === null ? '—' : `${v} days`), note: 'Available feet ÷ feet used per day (last 12 months)' })}
@@ -456,7 +456,7 @@ router.get('/exec/inventory', need('executive'), async (req, res) => {
     <p class="small muted">Coil drill-down: <a href="/coils">Coils</a>, <a href="/purchasing/reorder">Reorder</a>, <a href="/purchasing">Purchasing</a>. Finished stock and flat sheets aren't in the value (no cost kept for them).</p>
     <h2>Coil age</h2>${table('aging', agingCols, inv.aging)}
     <h2>Below reorder point</h2>${table('below', belowCols, inv.below_list, { empty: 'None (or no reorder settings yet).' })}
-    <h2>Slow-moving and dead coil (not used in 90+ days)</h2>${table('slow', slowCols, inv.slow)}
+    <h2>Slow-moving and dead coil (not used in ${inv.slow_days}+ days)</h2>${table('slow', slowCols, inv.slow)}
     <h2>Adjustments, last 90 days</h2><ul>${inv.adjustments.map((a) => html`<li>${a.kind.replace(/_/g, ' ')}: ${a.n} (${num(a.lf, 0)} ft)</li>`)}</ul>
     ${c ? html`<h2>Coil price trend (from purchase orders)</h2>${table('trend', trendCols, inv.price_trend, { empty: 'No coil purchase orders yet.' })}` : ''}
     <h2>Suppliers</h2>${table('suppliers', supCols, inv.suppliers)}` });
@@ -478,8 +478,8 @@ router.get('/exec/money', need('executive'), async (req, res) => {
     <div class="card"><strong>Where these come from.</strong> <span class="src src-crm">CRM</span> = this app's orders and job costs. <span class="src src-quickbooks">QuickBooks</span> = the CRM's copy of QuickBooks invoices, payments and balances.
       ${m.qbo_connected ? html`QuickBooks history last read ${when(m.fresh.ar_synced)}; customer balances ${when(m.fresh.balances)}; last change sent ${when(m.fresh.last_sync)}.` : html`<span class="warn-text">QuickBooks isn't connected here, so QuickBooks numbers are old or empty.</span>`}
       This is operational reporting, not a profit and loss statement: QuickBooks is the books.</div>
-    <div class="kpis">${kpi('Confirmed sales', m.sales.confirmed, { source: 'CRM' })}${kpi('Invoiced (orders completed)', m.sales.invoiced, { source: 'CRM' })}${kpi('Invoiced in QuickBooks', m.sales.qbo_invoiced, { source: 'QuickBooks', note: 'With tax, less credit memos and refunds' })}
-      ${c ? kpi('Gross profit (completed)', m.profit.gp, { source: 'CRM', note: `Margin ${pct(m.profit.margin)}; estimate on orders made ${money(m.profit.est_gp)} (${pct(m.profit.est_margin)})` }) : ''}
+    <div class="kpis">${kpi('Confirmed sales', m.sales.confirmed, { source: 'CRM' })}${kpi('Invoiced (orders completed)', m.sales.invoiced, { source: 'CRM' })}${kpi('Invoiced in QuickBooks', m.sales.qbo_invoiced, { source: 'QuickBooks', note: 'With tax; deposit invoices included, less credit memos and refunds' })}
+      ${c ? kpi('Gross profit (completed)', m.profit.gp, { source: 'CRM', note: `Margin ${pct(m.profit.margin)}${m.profit.incomplete_n ? `; ${m.profit.incomplete_n} jobs with costs missing left out` : ''}; estimate on orders made ${money(m.profit.est_gp)} (${pct(m.profit.est_margin)})` }) : ''}
       ${kpi('Owed to us', a.owed, { source: 'QuickBooks' })}${kpi('Deposits not paid', m.snap.deposits_due, { source: 'QuickBooks' })}
       ${kpi('Credit exposure', m.snap.credit.exposure, { source: 'QuickBooks', note: `Limits set total ${money(m.snap.credit.limits)}` })}
       ${c ? kpi('Delivery profit (completed orders)', m.delivery.profit, { note: `Charged ${money(m.delivery.charge)}, cost ${money(m.delivery.cost)}` }) : ''}</div>
@@ -573,16 +573,18 @@ const DEFS = [
   ['Comparisons', '"Before" is the period just before of the same length; for this week, month, quarter and year to date it\'s the same number of days at the start of the previous one (a partial-period comparison, marked). "Last year" is the same dates a year earlier.'],
   ['Confirmed sales', 'Orders made (quote approved) in the period, not cancelled, at their current total before tax: lines, delivery and setup, less discount. One order counts once however many revisions or change orders it had. Deposits are not sales.'],
   ['Invoiced (CRM)', 'Orders completed (picked up or delivered) in the period, before tax, less credits entered on the order.'],
-  ['Invoiced (QuickBooks)', 'Invoices dated in the period in the CRM\'s copy of QuickBooks, less credit memos and refunds dated in the period, leaving out deposit invoices (numbers ending -D). With tax, as QuickBooks shows them.'],
+  ['Invoiced (QuickBooks)', 'Everything billed in QuickBooks in the period: invoices dated in it, deposit invoices (numbers ending -D) included, less credit memos and refunds dated in it. With tax, as QuickBooks shows them. A final invoice already has its deposit taken off, so final + deposit invoice = the order, counted once. A deposit invoice dated in an earlier month counts in that month.'],
   ['Payments received', 'Payments applied to invoices, by payment date, from QuickBooks.'],
-  ['Estimated gross profit', 'For orders made in the period: the estimate saved when each was ordered (sales less estimated cost), from job costing. Orders with no estimate are counted and listed as missing.'],
-  ['Actual gross profit and margin', 'For orders completed in the period: job cost sales less actual cost (coil at its own cost, labor, machine, packing, delivery, rework). Margin = total profit ÷ total sales (weighted). Orders with costs not complete are counted.'],
+  ['Selling margin', 'Line sales less material cost only (coil at its cost plus freight, supplies, accessories), ÷ line sales. A quick price check; shown with the estimate on an order.'],
+  ['Estimated manufacturing margin', 'Sales before tax less the full estimated job cost (material, labor, machine, overhead, packing, delivery), ÷ sales. From job costing\'s estimate; saved when the order is made. The margin check on orders uses this one.'],
+  ['Estimated gross profit', 'For orders made in the period: the estimated manufacturing margin in dollars, from the estimate saved when each was ordered. Orders whose estimate has costs missing are left out and counted as missing, never as $0 cost.'],
+  ['Actual gross profit and margin', 'For orders completed in the period: job cost sales less actual cost (the same parts as the estimate, plus rework). Margin = total profit ÷ total sales of the jobs counted (weighted). Jobs with any cost missing are left out of profit and margin (their sales are shown separately), so a missing cost never counts as $0.'],
   ['Open quotes', 'Quotes not expired (two weeks, or the date on the quote), before tax.'],
   ['Ordered, not invoiced', 'Orders Ordered, In production or Ready with no QuickBooks invoice yet.'],
   ['Production backlog', 'Orders Ordered or In production.'],
   ['Inventory value', 'Coil on hand (received, in stock, on the machine, quarantined) × its cost per foot, plus supplies on hand × average cost. Finished stock and flat sheets aren\'t valued.'],
   ['Owed to us', 'Open QuickBooks invoice balances, aged by due date.'],
-  ['Credit exposure', 'Each customer\'s QuickBooks balance plus orders made and not yet invoiced (less deposits).'],
+  ['Credit exposure', 'The same calculation as the credit check on orders: each customer\'s QuickBooks balance (not below 0) plus orders made and not yet invoiced, and orders invoiced since that balance was read, less deposits received or already in the balance.'],
   ['Quote conversion', 'Quotes written in the period (one group), accepted ÷ decided (accepted, declined or cancelled, expired). Still-open quotes are left out until decided. By value uses the same quotes.'],
   ['Days to close', 'Average days from writing a quote to its approval, for quotes written in the period and accepted.'],
   ['New and repeat customers', 'New = the order is the customer\'s first order ever. Second-order rate = of customers whose first order was over 90 days ago, the share who ordered again.'],
@@ -592,6 +594,7 @@ const DEFS = [
   ['Linear and square feet made', 'From production runs (coil feet used includes scrap). Square feet = pieces × length × the line\'s width or the profile\'s coverage.'],
   ['Scrap %', 'Scrap feet ÷ coil feet used.'],
   ['Inventory turnover', 'Coil cost used in the last 12 months ÷ coil value now.'],
+  ['Available coil', 'Coil on hand that isn\'t in quarantine, less what is reserved for orders.'],
   ['Days of supply', 'Coil feet available (on hand less reserved) ÷ average feet used per day over the last 12 months.'],
   ['Goals', 'Actual uses the same definitions. Expected by now uses month weights (equal if not set). Forecast = actual ÷ the expected share: a forecast, not a promise.'],
   ['Exceptions', 'Each problem has a key from what it\'s about (the order, the due date, the PO), so it shows once. Resolved hides it until the key changes.'],

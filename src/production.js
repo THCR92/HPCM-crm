@@ -34,6 +34,27 @@ async function undoRun(db, runId) {
   return run;
 }
 
+// The coil checks every cut from a coil goes through (finding 17): order runs, stock runs and
+// flat-sheet shearing. Locks the coil. Refuses a coil that can't be used, and footage promised
+// to other order lines unless the person said to cut into it (those orders then reserve elsewhere).
+class CoilUseError extends Error {}
+async function protect(db, { coilId, lf, orderItemId = null, useReserved = false }) {
+  const { rows: [f] } = await db.query(`SELECT c.coil_tag, c.status::text AS status, c.current_lf,
+      COALESCE((SELECT sum(r.lf - r.consumed_lf) FROM coil_reservations r WHERE r.coil_id = c.coil_id AND r.status = 'active'
+                AND r.order_item_id IS DISTINCT FROM $2), 0) AS others,
+      (SELECT string_agg(DISTINCT o.order_number, ', ') FROM coil_reservations r JOIN orders o USING (order_id)
+        WHERE r.coil_id = c.coil_id AND r.status = 'active' AND r.order_item_id IS DISTINCT FROM $2) AS whose
+    FROM coils c WHERE c.coil_id = $1 FOR UPDATE`, [coilId, orderItemId]);
+  if (!f) throw new CoilUseError('Pick a coil.');
+  if (f.status === 'quarantine') throw new CoilUseError(`Coil ${f.coil_tag} is in quarantine. Someone with receiving approval has to release it first.`);
+  if (['returned', 'scrapped'].includes(f.status)) throw new CoilUseError(`Coil ${f.coil_tag} was ${f.status === 'returned' ? 'sent back to the supplier' : 'scrapped'}, so it can't be used.`);
+  const free = Number(f.current_lf) - Number(f.others);
+  if (lf > free + 0.05 && Number(f.others) > 0 && !useReserved) {
+    throw new CoilUseError(`Only ${Math.max(0, Math.round(free * 10) / 10)} LF of coil ${f.coil_tag} is free: ${Math.round(Number(f.others) * 10) / 10} LF is reserved for ${f.whose}. Pick another coil, or tick "Cut into coil reserved for other orders" (they'll reserve from other coils).`);
+  }
+  return f;
+}
+
 // Database messages worth showing to a person as-is.
 const runError = (err) => {
   if (err.code === '23514' && /qty_on_hand/.test(err.message)) {
@@ -46,4 +67,4 @@ const runError = (err) => {
   return null;
 };
 
-module.exports = { RUNNABLE, footage, undoRun, runError };
+module.exports = { RUNNABLE, footage, undoRun, runError, protect, CoilUseError };

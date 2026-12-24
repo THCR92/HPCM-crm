@@ -135,16 +135,9 @@ async function lines(db, workOrderId) {
   return rows;
 }
 
-// Lines that need a drawing or size and don't have one.
+// Lines that miss a manufacturing spec (src/specs.js, finding 18).
 async function missingSpecs(db, workOrderId) {
-  const { rows } = await db.query(`
-    SELECT oi.line_no, p.name FROM work_order_lines wl JOIN order_items oi USING (order_item_id) JOIN products p USING (product_id)
-    WHERE wl.work_order_id = $1 AND (
-      ((p.needs_drawing OR p.needs_dims) AND NOT EXISTS (SELECT 1 FROM order_attachments a
-         WHERE a.order_item_id = oi.order_item_id AND NOT a.is_proof AND NOT a.pending AND a.retired_at IS NULL))
-      OR (p.needs_dims AND oi.dims IS NULL))
-    ORDER BY oi.line_no`, [workOrderId]);
-  return rows;
+  return require('./specs').missing(db, { workOrderId });
 }
 
 async function load(db, workOrderId, lock = false) {
@@ -161,7 +154,7 @@ async function start(db, id, who, { operator = null } = {}) {
   const w = await load(db, id, true);
   if (w.status !== 'planned') throw new WorkOrderError(`It's ${STATUS_LABEL[w.status].toLowerCase()}, not planned.`);
   const missing = await missingSpecs(db, id);
-  if (missing.length) throw new WorkOrderError(`Line ${missing.map((m) => m.line_no).join(', ')} needs its drawing (and size) before this can start.`);
+  if (missing.length) throw new WorkOrderError(require('./specs').message(missing, 'before this can start'));
   // Credit hold, deposit and change orders, the same as the order page (src/order-status.js).
   await require('./order-status').startWork(db, w.order_id);
   // Everything else the release needs (machine not down, material when that setting is on).
@@ -263,11 +256,13 @@ async function pick(db, id, lineId, qty, who) {
   const n = Number(qty);
   if (!(n >= 0)) throw new WorkOrderError('Enter the quantity picked.');
   const w = await load(db, id, true);
+  // Picking is work on an open work order only, and a zero count starts nothing (finding 22).
+  if (!['planned', 'in_progress', 'on_hold'].includes(w.status)) throw new WorkOrderError(`It's ${STATUS_LABEL[w.status].toLowerCase()}, so nothing can be picked on it.`);
   if (n > 0) await require('./order-status').startWork(db, w.order_id);
   const { rows: [l] } = await db.query(`UPDATE work_order_lines wl SET picked_qty = $3 FROM order_items oi
     WHERE wl.work_order_line_id = $1 AND wl.work_order_id = $2 AND oi.order_item_id = wl.order_item_id RETURNING oi.line_no`, [lineId, id, n]);
   if (!l) throw new WorkOrderError('That line is not on this work order.');
-  await db.query(`UPDATE work_orders SET status = 'in_progress', actual_start = COALESCE(actual_start, now()) WHERE work_order_id = $1 AND status = 'planned'`, [id]);
+  if (n > 0) await db.query(`UPDATE work_orders SET status = 'in_progress', actual_start = COALESCE(actual_start, now()) WHERE work_order_id = $1 AND status = 'planned'`, [id]);
   await event(db, id, 'picked', `Line ${l.line_no}: ${n} picked`, who);
 }
 

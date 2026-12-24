@@ -64,7 +64,8 @@ function incomingSection(rows, gauges, colorOpts) {
       <tbody>${rows.map((i) => html`<tr><td>${i.color_label}${i.substrate ? html` <span class="muted small">${i.substrate}</span>` : ''}</td><td>${i.gauge}</td>
         <td class="num">${num(i.width_in, 3)}"</td><td class="num">${lf(i.lf)}</td><td class="num">${Number(i.reserved_lf) ? lf(i.reserved_lf) : ''}</td>
         <td>${i.expected_on ? date(i.expected_on) : html`<span class="muted">not set</span>`}</td><td>${i.supplier_po || ''}</td><td>${i.for_orders || ''}</td>
-        ${can('inventory') ? html`<td class="num">
+        ${can('inventory') && i.po_line_id ? html`<td class="num small"><a href="/purchasing/orders/${i.po_id}/receive">Receive on the PO</a></td>`
+    : can('inventory') ? html`<td class="num">
           <form method="post" action="/coils/incoming/${i.incoming_id}/receive" class="inline">
             <input name="coil_tag" placeholder="Coil tag" required size="8"> <input name="lf" type="number" step="0.1" min="1" placeholder="${num(i.lf, 0)} LF" style="width:6rem">
             <button class="btn small primary">Received</button></form>
@@ -199,7 +200,8 @@ router.get('/coils', async (req, res) => {
   const { rows: incoming } = await query(`
     SELECT i.*, col.label AS color_label, g.gauge, a.reserved_lf, a.available_lf,
            (SELECT string_agg(DISTINCT o.order_number, ', ') FROM coil_reservations r JOIN orders o USING (order_id)
-             WHERE r.incoming_id = i.incoming_id AND r.status = 'active') AS for_orders
+             WHERE r.incoming_id = i.incoming_id AND r.status = 'active') AS for_orders,
+           (SELECT l.po_id FROM purchase_order_lines l WHERE l.po_line_id = i.po_line_id) AS po_id
     FROM coil_incoming i JOIN v_incoming_availability a USING (incoming_id) JOIN v_colors col ON col.color_id = i.color_id
     JOIN gauges g ON g.gauge_id = i.gauge_id ORDER BY i.expected_on NULLS LAST, i.incoming_id`);
   const { rows: shortages } = await query(`
@@ -225,7 +227,7 @@ router.get('/coils', async (req, res) => {
           html`<option value="${g.gauge_id}" ${g.gauge === 26 ? 'selected' : ''}>${g.gauge} ga</option>`)}</select></label>
         <label>Width (in) *<input name="width_in" type="number" step="0.001" min="1" required></label>
         <label>Linear feet *<input name="initial_lf" type="number" step="0.1" min="1" required></label>
-        ${can('prices') ? html`<label>Cost per LF<input name="cost_per_lf" type="number" step="0.0001" min="0"></label>` : ''}
+        ${can('costs') ? html`<label>Cost per LF<input name="cost_per_lf" type="number" step="0.0001" min="0"></label>` : ''}
         <label>Weight on tag (lb, optional)<input name="initial_weight_lb" type="number" step="0.1" min="0"></label>
         <label>Received on<input name="received_on" type="date"></label>
         <label>Supplier PO #<input name="supplier_po"></label>
@@ -287,7 +289,7 @@ router.post('/coils', need('inventory'), async (req, res) => {
                            cost_per_lf, initial_weight_lb, received_on, supplier_po, heat_number, notes, substrate)
         VALUES ($1, $2, $3, $4, $5, $5, $6, $11, COALESCE($7::date, current_date), $8, $9, $10, $12)
         RETURNING coil_id`,
-      [tag, Number(b.color_id), Number(b.gauge_id), width, feet, optional(b.cost_per_lf),
+      [tag, Number(b.color_id), Number(b.gauge_id), width, feet, can('costs') ? optional(b.cost_per_lf) : null,
         b.received_on || null, (b.supplier_po || '').trim() || null, (b.heat_number || '').trim() || null,
         (b.notes || '').trim() || null, optional(b.initial_weight_lb), (b.substrate || '').trim() || null]);
       // Orders short on this color reserve from it (Tyler 2026-12-22).
@@ -337,7 +339,7 @@ router.get('/coils/:id(\\d+)', async (req, res) => {
       <dt>Feet left</dt><dd><strong>${lf(c.current_lf)}</strong> of ${lf(c.initial_lf)}</dd>
       ${c.avail ? html`<dt>Reserved</dt><dd>${lf(c.avail.reserved_lf)} · <strong>${lf(c.avail.available_lf)} available</strong></dd>` : ''}
       ${c.initial_weight_lb ? html`<dt>Weight on tag</dt><dd>${num(c.initial_weight_lb, 1)} lb</dd>` : ''}
-      ${c.cost_per_lf && can('prices') ? html`<dt>Cost</dt><dd>${money(c.cost_per_lf)}/LF · ${money(c.current_lf * c.cost_per_lf)} left</dd>` : ''}
+      ${c.cost_per_lf && can('costs') ? html`<dt>Cost</dt><dd>${money(c.cost_per_lf)}/LF · ${money(c.current_lf * c.cost_per_lf)} left</dd>` : ''}
       <dt>Received</dt><dd>${date(c.received_on)}${c.supplier_po ? ` · PO ${c.supplier_po}` : ''}${c.heat_number ? ` · heat ${c.heat_number}` : ''}</dd>
       ${c.notes ? html`<dt>Notes</dt><dd>${c.notes}</dd>` : ''}
     </dl></div>
@@ -447,6 +449,7 @@ router.get('/stock', async (req, res) => {
           <select name="coil_id"><option value="">Not from a coil / already counted</option>
           ${coils.map((c) => html`<option value="${c.coil_id}">${c.coil_tag}: ${c.color_label}, ${c.gauge} ga (${num(c.current_lf, 0)} LF left)</option>`)}</select></label>
         <label>Coil feet used<input name="lf_used" type="number" step="0.1" min="0" placeholder="pieces × length"></label>
+        <label class="check"><input type="checkbox" name="use_reserved" value="1"> Cut into coil reserved for other orders</label>
         <label>By<input name="operator" value="${userName()}"></label>
         <div class="span2 actions"><button class="btn primary">Add to stock</button></div>
       </form>
@@ -487,12 +490,19 @@ router.post('/stock', need('inventory'), async (req, res) => {
       const coilId = Number(b.coil_id) || null;
       if (coilId) {
         const typed = Number(b.lf_used);
-        const used = typed > 0 ? typed : footage(qty, len);
+        // Trim is slit from the coil: as many pieces across as its flat width allows (finding 17).
+        const { rows: [pc] } = await db.query(`SELECT p.girth_in, p.category::text AS category, c.width_in FROM products p, coils c
+          WHERE p.product_id = $1 AND c.coil_id = $2`, [productId, coilId]);
+        const girth = pc && pc.category !== 'panel' ? Number(pc.girth_in) || null : null;
+        const used = typed > 0 ? typed : footage(qty, len, { girth, coilWidth: pc ? Number(pc.width_in) : null });
+        // The same coil checks as order runs: usable, and not footage promised to orders.
+        await require('../production').protect(db, { coilId, lf: used, useReserved: b.use_reserved === '1' });
         // The run trigger takes the footage off the coil and adds the pieces to stock.
         await db.query(`
           INSERT INTO production_runs (coil_id, finished_good_id, pieces, length_in, lf_used, operator)
           VALUES ($1, $2, $3, $4, $5, $6)`,
         [coilId, fg.finished_good_id, qty, len, used, (b.operator || '').trim() || null]);
+        await require('../reservations').rebalance(db, { coilId }, userName(), 'Coil cut for stock');
       } else {
         await db.query(`INSERT INTO finished_goods_transactions (finished_good_id, txn_type, qty_delta, performed_by, note)
                         VALUES ($1, 'adjust', $2, $3, 'Added to stock')`,
@@ -501,6 +511,7 @@ router.post('/stock', need('inventory'), async (req, res) => {
     });
     res.redirect('/stock');
   } catch (err) {
+    if (err instanceof require('../production').CoilUseError) return back(res, '/stock', err.message);
     back(res, '/stock', runError(err) || err.message);
   }
 });

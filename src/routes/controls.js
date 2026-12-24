@@ -62,21 +62,23 @@ async function orderSection(o) {
     : custDep && custDep.deposit_required_pct !== null && o.status === 'quote'
       ? html`<p>This customer pays a <strong>${Number(custDep.deposit_required_pct)}%</strong> deposit before work starts.</p>` : ''}
     ${showCosts ? html`
-    <details ${est.problems.length ? 'open' : ''}><summary>Estimated cost and margin: <strong>${est.margin_pct === null ? 'no costs yet' : `${est.margin_pct}%`}</strong>
+    <details ${est.problems.length ? 'open' : ''}><summary>Estimated manufacturing margin: <strong>${est.margin_pct === null ? 'no costs yet' : `${est.margin_pct}%`}</strong>
       ${est.min_margin !== null ? html`<span class="muted small">(minimum ${est.min_margin}%)</span>` : ''}
       ${est.uncosted.length ? html`<span class="muted small">· ${est.uncosted.length} line${est.uncosted.length === 1 ? '' : 's'} with no cost</span>` : ''}</summary>
-      <p class="muted small">Only Admins and people with "See estimated costs and margins" see this. Coil lines use the coil footage
-        (with the waste allowance) at what that coil cost, plus freight, plus the machine's cost per foot. The margin counts lines
-        that have a cost.</p>
+      <p class="muted small">Only Admins and people with "See estimated costs and margins" see this. This is the job cost estimate:
+        coil footage (with the waste allowance) at its cost plus freight, labor, machine, overhead, packing and delivery.
+        Lines with no material cost are left out of the margin, not counted as $0.
+        Selling margin (line sales less material only): ${est.selling_margin_pct === null ? '—' : `${est.selling_margin_pct}%`}.</p>
+      ${est.missing && est.missing.length ? html`<p class="alert warn small">Costs missing, so the margin is too high: ${est.missing.slice(0, 6).join('; ')}${est.missing.length > 6 ? ` and ${est.missing.length - 6} more` : ''}.</p>` : ''}
       <div class="table-wrap"><table class="list"><thead><tr><th class="num">Line</th><th>Item</th><th class="num">Sells for</th><th class="num">Material</th>
-        <th class="num">Shop</th><th class="num">Margin</th><th>Cost from</th></tr></thead><tbody>
+        <th class="num">Labor, machine, overhead</th><th class="num">Margin</th><th>Cost from</th></tr></thead><tbody>
         ${est.lines.map((l) => html`<tr><td class="num">${l.line_no}</td><td>${l.name}</td><td class="num">${money(l.revenue)}</td>
           <td class="num">${l.costed ? money(l.material) : html`<span class="warn-text">no cost</span>`}</td>
-          <td class="num">${l.costed ? money(l.shop) : ''}${l.shop_missing ? html` <span class="muted small" title="No cost per foot set on its work center">?</span>` : ''}</td>
+          <td class="num">${l.costed ? money(l.shop) : ''}</td>
           <td class="num">${l.costed && l.revenue > 0 ? `${Math.round(((l.revenue - l.cost) / l.revenue) * 1000) / 10}%` : ''}</td>
           <td class="small muted">${l.source || ''}</td></tr>`)}
       </tbody></table></div>
-      <p>Costed lines sell for ${money(est.revenue)} and cost about ${money(est.cost)}: ${money(est.revenue - est.cost)} margin.
+      <p>With delivery, setup and packing, the costed part of the order sells for ${money(est.revenue)} and costs about ${money(est.cost)}: ${money(est.revenue - est.cost)} margin.
         ${o.est_costed_at ? html`<span class="muted small">When ordered: ${o.est_margin_pct === null ? 'no costs' : `${Number(o.est_margin_pct)}%`} (${money(o.est_cost)}).</span>` : ''}</p>
       ${est.categories.length > 1 || est.categories.some((c) => c.floor !== null) ? html`<p class="small">${est.categories.map((c) => html`${catLabel(c.category)} ${c.margin_pct}%${
         c.floor !== null ? html` <span class="muted">(min ${c.floor}%)</span>` : ''}`).reduce((a, b) => html`${a} · ${b}`)}</p>` : ''}

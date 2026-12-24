@@ -239,7 +239,7 @@ async function releaseChecks(db, workOrderId) {
   const ok = await Controls.approvedKinds(db, w.order_id);
   for (const p of found.filter((x) => !ok.has(x.kind))) add(p.kind === 'deposit' ? 'payment' : 'credit', p.message);
   const missing = await WorkOrders.missingSpecs(db, workOrderId);
-  if (missing.length) add('drawings', `Line ${missing.map((m) => m.line_no).join(', ')} needs its drawing or size`);
+  if (missing.length) add('drawings', require('./specs').message(missing, 'first').replace(/\.$/, ''));
   const blockShort = (await setting(db, 'schedule_block_short_material')) === 'on';
   const { rows: [m] } = await db.query(`SELECT COALESCE(sum(n.short_lf), 0) AS short, COALESCE(sum(n.incoming_lf), 0) AS incoming,
       (SELECT max(i.expected_on) FROM coil_reservations r JOIN coil_incoming i USING (incoming_id)

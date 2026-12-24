@@ -289,7 +289,7 @@ async function finishOrderIfAllOut(db, orderId, kind, receivedBy, who) {
   if (!all.length || all.some((b) => !b.done_at)) return false;
   const { rows: [o] } = await db.query('SELECT status::text AS status FROM orders WHERE order_id = $1', [orderId]);
   if (['completed', 'invoiced'].includes(o.status)) return false;
-  await require('./order-status').finishChecks(db, orderId, who, { tickAll: true });
+  await require('./order-status').finishChecks(db, orderId, who, { tickAll: true, leaving: true });
   const { rows: ships } = await db.query("SELECT count(*)::int AS n FROM shipments WHERE order_id = $1 AND status IN ('delivered', 'picked_up')", [orderId]);
   await db.query(`UPDATE orders SET status = 'completed', completed_at = COALESCE(completed_at, now()), completed_by = COALESCE(completed_by, $2), handed_off_at = now(),
       handed_off_by = $2, handoff_method = $3, received_by = $4, handoff_note = $5, updated_by = $2, delivered_on = (now() AT TIME ZONE 'America/Denver')::date

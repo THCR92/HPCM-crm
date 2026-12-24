@@ -375,7 +375,7 @@ async function cancel(db, poId, who, reason) {
 async function dropIncoming(db, l, who, why) {
   if (!l.incoming_id) return;
   const { rows: [i] } = await db.query("SELECT status FROM coil_incoming WHERE incoming_id = $1", [l.incoming_id]);
-  if (i && i.status === 'open') await Reservations.cancelIncoming(db, l.incoming_id, who, why);
+  if (i && i.status === 'open') await Reservations.cancelIncoming(db, l.incoming_id, who, why, { fromPo: true });
 }
 
 // The supplier is short: some is on backorder (with a new date), or the rest isn't coming.
@@ -572,8 +572,32 @@ async function rejectQuarantine(db, receiptLineId, who, note) {
     WHERE rl.receipt_line_id = $1 FOR UPDATE OF rl`, [receiptLineId]);
   if (!x || !x.quarantine || x.released_at || x.rejected_at) throw new PurchasingError('That isn\'t in quarantine.');
   await db.query('UPDATE po_receipt_lines SET rejected_by = $2, rejected_at = now(), reject_note = $3 WHERE receipt_line_id = $1', [receiptLineId, who, text(note, 500)]);
-  if (x.coil_id) await db.query("UPDATE coils SET status = 'returned', updated_at = now() WHERE coil_id = $1 AND status = 'quarantine'", [x.coil_id]);
+  const orders = new Set();
+  if (x.coil_id) {
+    // Finding 16: the rejected coil's footage leaves stock (a return-to-supplier entry, so the
+    // history shows it), and orders reserved on it let go and look again.
+    const { rows: [c] } = await db.query('SELECT current_lf FROM coils WHERE coil_id = $1 FOR UPDATE', [x.coil_id]);
+    if (c && Number(c.current_lf) > 0) {
+      await db.query(`INSERT INTO coil_transactions (coil_id, txn_type, lf_delta, performed_by, note)
+        VALUES ($1, 'return_to_vendor', $2, $3, $4)`, [x.coil_id, -Number(c.current_lf), who, `Rejected from quarantine: ${text(note, 400)}`]);
+    }
+    await db.query("UPDATE coils SET status = 'returned', updated_at = now() WHERE coil_id = $1 AND status = 'quarantine'", [x.coil_id]);
+    const { rows: res } = await db.query("SELECT * FROM coil_reservations WHERE coil_id = $1 AND status = 'active' FOR UPDATE", [x.coil_id]);
+    for (const r of res) { await Reservations.release(db, r, null, who, 'Coil rejected from quarantine'); orders.add(r.order_id); }
+  }
   await db.query('UPDATE purchase_order_lines SET received_qty = GREATEST(0, received_qty - $2) WHERE po_line_id = $1', [x.po_line_id, x.qty]);
+  // Still owed by the supplier: the footage goes back on the way, so orders and the reorder plan see it.
+  const { rows: [l] } = await db.query(`SELECT l.*, po.po_number, po.expected_on AS po_expected, po.status::text AS po_status FROM purchase_order_lines l
+    JOIN purchase_orders po USING (po_id) WHERE l.po_line_id = $1`, [x.po_line_id]);
+  if (x.coil_id && l && COIL_KINDS.includes(l.kind) && !l.short_closed && !['cancelled', 'closed'].includes(l.po_status) && Number(x.lf) > 0) {
+    const i = await Reservations.addIncoming(db, {
+      color_id: l.color_id, gauge_id: l.gauge_id, width_in: l.width_in, substrate: l.substrate, lf: Number(x.lf),
+      expected_on: l.expected_on || l.po_expected, supplier_po: l.po_number, note: `${l.po_number} line ${l.line_no} (replacing a rejected coil)`,
+    }, who);
+    await db.query('UPDATE coil_incoming SET po_line_id = $2 WHERE incoming_id = $1', [i.incoming_id, l.po_line_id]);
+    await db.query('UPDATE purchase_order_lines SET incoming_id = $2 WHERE po_line_id = $1', [l.po_line_id, i.incoming_id]);
+  }
+  for (const oid of [...orders].sort((a, b) => a - b)) await Reservations.sync(db, oid, who, 'Coil rejected from quarantine');
   await event(db, x.po_id, 'rejected', `Receipt line ${receiptLineId} rejected: ${text(note, 500)}`, who);
   await load(db, x.po_id, true);
   await refreshStatus(db, x.po_id, who);

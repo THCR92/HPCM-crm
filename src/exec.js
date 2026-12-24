@@ -101,18 +101,21 @@ async function sales(db, from, to, scope = 'all') {
       count(*) FILTER (WHERE completed_on BETWEEN $1 AND $2 AND status IN ('completed', 'invoiced')) AS invoiced_n,
       COALESCE(sum(amount - credits) FILTER (WHERE completed_on BETWEEN $1 AND $2 AND status IN ('completed', 'invoiced')), 0) AS invoiced
     FROM o`, p);
-  // QuickBooks: invoices dated in the period, less credit memos and refunds; deposits left out.
+  // QuickBooks: everything billed in the period = invoices dated in it, deposit invoices (HP-n-D)
+  // included, less credit memos and refunds (finding 3). The final invoice already has the deposit
+  // taken off ("Less deposit"), so the deposit invoice is the rest of the sale, not a double count.
   const q = [from, to]; const sq = scopeSql(scope, q);
   const { rows: [b] } = await db.query(`
     SELECT COALESCE(sum(d.total) FILTER (WHERE d.kind = 'invoice'), 0) AS invoices, COALESCE(sum(d.total) FILTER (WHERE d.kind IN ('credit_memo', 'refund')), 0) AS credits,
-      count(*) FILTER (WHERE d.kind = 'invoice')::int AS n
+      COALESCE(sum(d.total) FILTER (WHERE d.kind = 'invoice' AND COALESCE(d.doc_number, '') ~ '-D$'), 0) AS deposits,
+      count(*) FILTER (WHERE d.kind = 'invoice' AND COALESCE(d.doc_number, '') !~ '-D$')::int AS n
     FROM ar_docs d JOIN customers c ON c.customer_id = d.customer_id
-    WHERE d.txn_date BETWEEN $1 AND $2 AND NOT d.voided AND COALESCE(d.doc_number, '') !~ '-D$' AND ${sq}`, q);
+    WHERE d.txn_date BETWEEN $1 AND $2 AND NOT d.voided AND ${sq}`, q);
   const { rows: [pay] } = await db.query(`SELECT COALESCE(sum(pm.amount), 0) AS paid FROM ar_payments pm JOIN ar_docs d ON d.qbo_id = pm.qbo_invoice AND d.kind = 'invoice'
     JOIN customers c ON c.customer_id = d.customer_id WHERE pm.paid_on BETWEEN $1 AND $2 AND ${sq}`, q);
   return {
     confirmed: r2(r.confirmed), confirmed_n: Number(r.confirmed_n), quoted: r2(r.quoted), quoted_n: Number(r.quoted_n), invoiced: r2(r.invoiced), invoiced_n: Number(r.invoiced_n),
-    qbo_invoiced: r2(Number(b.invoices) - Number(b.credits)), qbo_invoices_n: b.n, qbo_credits: r2(b.credits), qbo_payments: r2(pay.paid),
+    qbo_invoiced: r2(Number(b.invoices) - Number(b.credits)), qbo_invoices_n: b.n, qbo_credits: r2(b.credits), qbo_deposit_invoices: r2(b.deposits), qbo_payments: r2(pay.paid),
   };
 }
 
@@ -123,19 +126,23 @@ async function profit(db, from, to, scope = 'all') {
   const { rows: [r] } = await db.query(`
     SELECT
       COALESCE(sum((pc.data->>'est_revenue')::numeric) FILTER (WHERE ${LOCAL('o.approved_at')} BETWEEN $1 AND $2), 0) AS est_revenue,
+      COALESCE(sum((pc.data->>'est_costed_revenue')::numeric) FILTER (WHERE ${LOCAL('o.approved_at')} BETWEEN $1 AND $2), 0) AS est_costed_revenue,
+      COALESCE(sum((pc.data->>'costed_revenue')::numeric) FILTER (WHERE done), 0) AS costed_revenue,
       COALESCE(sum((pc.data->>'est_gp')::numeric) FILTER (WHERE ${LOCAL('o.approved_at')} BETWEEN $1 AND $2), 0) AS est_gp,
-      count(*) FILTER (WHERE ${LOCAL('o.approved_at')} BETWEEN $1 AND $2 AND pc.data->>'est_gp' IS NULL) AS est_missing,
+      count(*) FILTER (WHERE ${LOCAL('o.approved_at')} BETWEEN $1 AND $2 AND (pc.data->>'est_gp') IS NULL) AS est_missing,
       COALESCE(sum((pc.data->>'revenue')::numeric) FILTER (WHERE done), 0) AS revenue,
       COALESCE(sum((pc.data->>'gp')::numeric) FILTER (WHERE done), 0) AS gp,
       count(*) FILTER (WHERE done) AS done_n,
       count(*) FILTER (WHERE done AND NOT COALESCE((pc.data->>'complete')::boolean, false)) AS incomplete_n,
-      count(*) FILTER (WHERE done AND (pc.data->>'gp')::numeric < 0) AS negative_n
+      count(*) FILTER (WHERE done AND COALESCE((pc.data->>'gp')::numeric, (pc.data->>'gp_known')::numeric) < 0) AS negative_n
     FROM orders o JOIN customers c ON c.customer_id = o.customer_id JOIN profit_cache pc USING (order_id)
     CROSS JOIN LATERAL (SELECT ${LOCAL('o.completed_at')} BETWEEN $1 AND $2 AND o.status IN ('completed', 'invoiced') AS done) x
     WHERE o.status <> 'cancelled' AND ${s}`, p);
   const out = Object.fromEntries(Object.entries(r).map(([k, v]) => [k, Number(v)]));
-  out.est_margin = out.est_revenue > 0 ? r1((out.est_gp / out.est_revenue) * 100) : null;
-  out.margin = out.revenue > 0 ? r1((out.gp / out.revenue) * 100) : null;
+  // Margins over jobs whose costs are complete only; the rest are counted separately.
+  out.est_margin = out.est_costed_revenue > 0 ? r1((out.est_gp / out.est_costed_revenue) * 100) : null;
+  out.margin = out.costed_revenue > 0 ? r1((out.gp / out.costed_revenue) * 100) : null;
+  out.uncosted_revenue = r2(out.revenue - out.costed_revenue);
   return out;
 }
 
@@ -163,16 +170,14 @@ async function snapshot(db, scope = 'all') {
       COALESCE(sum(d.balance) FILTER (WHERE ${LOCAL('now()')} - d.due_date > 90), 0) AS d90,
       max(d.updated_at) AS fresh
     FROM ar_docs d JOIN customers c ON c.customer_id = d.customer_id WHERE d.kind = 'invoice' AND NOT d.voided AND d.balance > 0 AND ${sq}`, q);
-  // Credit exposure: what each customer owes in QuickBooks plus orders made but not invoiced.
+  // Credit exposure: the same calculation as the credit check on orders (src/controls.js, finding 5).
   const e = []; const se = scopeSql(scope, e);
+  const { EXPOSURE_SQL } = require('./controls');
   const { rows: [cr] } = await db.query(`
-    SELECT COALESCE(sum(GREATEST(COALESCE(c.qbo_balance, 0), 0) + COALESCE(u.amount, 0)), 0) AS exposure,
-      COALESCE(sum(c.credit_limit), 0) AS limits, count(*) FILTER (WHERE c.credit_hold)::int AS holds,
-      count(*) FILTER (WHERE c.credit_limit IS NOT NULL AND GREATEST(COALESCE(c.qbo_balance, 0), 0) + COALESCE(u.amount, 0) > c.credit_limit)::int AS over_n,
-      max(c.qbo_balance_at) AS fresh
-    FROM customers c LEFT JOIN LATERAL (SELECT sum(t.grand_total - COALESCE(o.deposit_amount, 0)) AS amount FROM orders o JOIN v_order_totals t USING (order_id)
-      WHERE o.customer_id = c.customer_id AND o.status IN ('confirmed', 'in_production', 'ready', 'completed') AND o.qbo_invoice_id IS NULL) u ON true
-    WHERE (c.qbo_balance IS NOT NULL OR u.amount IS NOT NULL) AND ${se}`, e);
+    SELECT COALESCE(sum(x.exposure), 0) AS exposure, COALESCE(sum(x.credit_limit), 0) AS limits, count(*) FILTER (WHERE x.credit_hold)::int AS holds,
+      count(*) FILTER (WHERE x.credit_limit IS NOT NULL AND x.exposure > x.credit_limit + 0.004)::int AS over_n, max(x.qbo_balance_at) AS fresh
+    FROM (SELECT c.credit_limit, c.credit_hold, c.qbo_balance_at, ${EXPOSURE_SQL} AS exposure FROM customers c WHERE ${se}) x
+    WHERE x.exposure > 0 OR x.credit_hold OR x.credit_limit IS NOT NULL`, e);
   return {
     ...Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Number(v)])),
     ar: { owed: r2(ar.owed), n: ar.n, current: r2(ar.current), d1_30: r2(ar.d1_30), d31_60: r2(ar.d31_60), d61_90: r2(ar.d61_90), d90: r2(ar.d90), fresh: ar.fresh },
@@ -183,7 +188,8 @@ async function snapshot(db, scope = 'all') {
 async function stock(db) {
   const { rows: [c] } = await db.query(`SELECT COALESCE(sum(current_lf * COALESCE(cost_per_lf, 0)), 0) AS coil_value, COALESCE(sum(current_lf), 0) AS coil_lf,
       count(*) FILTER (WHERE cost_per_lf IS NULL AND current_lf > 0)::int AS no_cost,
-      COALESCE(sum(current_lf * COALESCE(cost_per_lf, 0)) FILTER (WHERE status = 'quarantine'), 0) AS quarantine_value
+      COALESCE(sum(current_lf * COALESCE(cost_per_lf, 0)) FILTER (WHERE status = 'quarantine'), 0) AS quarantine_value,
+      COALESCE(sum(current_lf) FILTER (WHERE status <> 'quarantine'), 0) AS usable_lf
     FROM coils WHERE status IN ('received', 'in_stock', 'on_machine', 'quarantine') AND current_lf > 0`);
   const { rows: [res] } = await db.query(`SELECT COALESCE(sum(r.lf - r.consumed_lf) FILTER (WHERE r.coil_id IS NOT NULL), 0) AS reserved_lf,
       COALESCE(sum(r.lf - r.consumed_lf) FILTER (WHERE r.incoming_id IS NOT NULL), 0) AS on_incoming_lf
@@ -192,12 +198,13 @@ async function stock(db) {
   const { rows: [s] } = await db.query('SELECT COALESCE(sum(GREATEST(qty_on_hand, 0) * COALESCE(avg_cost, 0)), 0) AS value, count(*) FILTER (WHERE avg_cost IS NULL AND qty_on_hand > 0)::int AS no_cost FROM supply_stock');
   const { rows: [po] } = await db.query(`SELECT COALESCE(sum(GREATEST(l.qty - COALESCE(l.received_qty, 0), 0) * COALESCE(l.unit_cost, 0)) FILTER (WHERE NOT l.short_closed), 0) AS open_value,
       count(DISTINCT p.po_id)::int AS n
-    FROM purchase_orders p JOIN purchase_order_lines l USING (po_id) WHERE p.status IN ('approved', 'sent', 'acknowledged', 'partially_received', 'in_transit')`);
+    FROM purchase_orders p JOIN purchase_order_lines l USING (po_id) WHERE p.status IN ('approved', 'sent', 'acknowledged', 'partial', 'in_transit')`);
   const { rows: [sh] } = await db.query(`SELECT count(*)::int AS n FROM shipments WHERE status IN ('planned', 'scheduled', 'loaded', 'out') AND kind <> 'pickup'
     AND appt_on BETWEEN ${LOCAL('now()')} AND ${LOCAL('now()')} + 7`);
   return {
     coil_value: r2(c.coil_value), coil_lf: r1(c.coil_lf), coil_no_cost: c.no_cost, quarantine_value: r2(c.quarantine_value), reserved_lf: r1(res.reserved_lf),
-    available_lf: r1(Number(c.coil_lf) - Number(res.reserved_lf)), incoming_lf: r1(inc.lf), incoming_n: inc.n, on_incoming_lf: r1(res.on_incoming_lf),
+    // Quarantined coil can't be used until released (finding 12), so it isn't available.
+    available_lf: r1(Number(c.usable_lf) - Number(res.reserved_lf)), quarantine_lf: r1(Number(c.coil_lf) - Number(c.usable_lf)), incoming_lf: r1(inc.lf), incoming_n: inc.n, on_incoming_lf: r1(res.on_incoming_lf),
     supply_value: r2(s.value), supply_no_cost: s.no_cost, inventory_value: r2(Number(c.coil_value) + Number(s.value)),
     po_open: r2(po.open_value), po_n: po.n, deliveries_7d: sh.n,
   };
@@ -242,7 +249,7 @@ async function orderRows(db, from, to, scope = 'all') {
     SELECT o.order_id, o.order_number, t.pre_tax_total AS amount, COALESCE(o.created_by, '(none)') AS salesperson, o.sales_rep, c.customer_id, c.display_name,
       c.customer_type::text AS customer_type, c.related_company, c.lead_source, c.referral_partner, c.account_manager, o.job_address_text, o.fulfillment::text AS fulfillment,
       (SELECT min(x.approved_at) FROM orders x WHERE x.customer_id = o.customer_id AND x.approved_at IS NOT NULL AND x.status <> 'cancelled') AS first_order_at,
-      o.approved_at, (pc.data->>'gp')::numeric AS gp, (pc.data->>'revenue')::numeric AS gp_revenue, (pc.data->>'est_gp')::numeric AS est_gp,
+      o.approved_at, (pc.data->>'gp')::numeric AS gp, (pc.data->>'costed_revenue')::numeric AS gp_revenue, (pc.data->>'est_gp')::numeric AS est_gp,
       COALESCE((pc.data->>'complete')::boolean, false) AS cost_complete, o.status::text AS status, o.delivery_charge
     FROM orders o JOIN v_order_totals t USING (order_id) JOIN customers c ON c.customer_id = o.customer_id LEFT JOIN profit_cache pc ON pc.order_id = o.order_id
     WHERE ${LOCAL('o.approved_at')} BETWEEN $1 AND $2 AND o.status <> 'cancelled' AND ${s}`, p);
@@ -304,7 +311,7 @@ async function customerStats(db, { scope = 'all', today = D.today() } = {}) {
   const p = [today]; const s = scopeSql(scope, p);
   const { rows } = await db.query(`
     WITH ord AS (
-      SELECT o.customer_id, o.order_id, ${LOCAL('o.approved_at')} AS on_day, t.pre_tax_total AS amount, (pc.data->>'gp')::numeric AS gp, (pc.data->>'revenue')::numeric AS gp_rev
+      SELECT o.customer_id, o.order_id, ${LOCAL('o.approved_at')} AS on_day, t.pre_tax_total AS amount, (pc.data->>'gp')::numeric AS gp, (pc.data->>'costed_revenue')::numeric AS gp_rev
       FROM orders o JOIN v_order_totals t USING (order_id) LEFT JOIN profit_cache pc ON pc.order_id = o.order_id
       WHERE o.approved_at IS NOT NULL AND o.status <> 'cancelled'),
     mix AS (
@@ -548,15 +555,17 @@ async function inventory(db, { today = D.today() } = {}) {
   const below = [...coilPlans, ...supplyPlans].filter((x) => x.below);
   const short = coilPlans.filter((x) => Number(x.short) > 0);
   const { rows: shortOrders } = await db.query("SELECT count(DISTINCT order_id)::int AS n FROM orders WHERE material_status = 'short' AND status IN ('confirmed', 'in_production')").catch(() => ({ rows: [{ n: null }] }));
+  // The slow-moving setting on the purchasing page (finding 11), not a fixed 90 days.
+  const slowDays = (await require('./purchasing').settings(db)).slowDays;
   const { rows: slow } = await db.query(`SELECT c.coil_tag, col.name AS color, g.gauge, c.width_in, c.current_lf, c.current_lf * COALESCE(c.cost_per_lf, 0) AS value,
       (SELECT max(r.run_at) FROM production_runs r WHERE r.coil_id = c.coil_id) AS last_used, c.received_on
     FROM coils c LEFT JOIN colors col USING (color_id) LEFT JOIN gauges g USING (gauge_id)
     WHERE c.status IN ('received', 'in_stock') AND c.current_lf > 0
-      AND COALESCE((SELECT max(r.run_at) FROM production_runs r WHERE r.coil_id = c.coil_id), c.received_on::timestamptz, c.created_at) < now() - interval '90 days'
-    ORDER BY value DESC NULLS LAST LIMIT 50`);
+      AND COALESCE((SELECT max(r.run_at) FROM production_runs r WHERE r.coil_id = c.coil_id), c.received_on::timestamptz, c.created_at) < now() - make_interval(days => $1)
+    ORDER BY value DESC NULLS LAST LIMIT 50`, [slowDays]);
   const suppliers = await Plan.supplierPerformance(db).catch(() => []);
   return { ...st, used_cost_365: r2(used.cost), used_lf_365: r1(used.lf), turnover, days_supply: daysSupply, aging, adjustments: adj, remnant_pieces: rem.n, price_trend: trend,
-    below: below.length, below_list: below.slice(0, 30), short: short.length, short_orders: shortOrders[0].n, slow, suppliers };
+    below: below.length, below_list: below.slice(0, 30), short: short.length, short_orders: shortOrders[0].n, slow, slow_days: slowDays, suppliers };
 }
 
 // ---- money (CRM and QuickBooks) -----------------------------------------------------------------
@@ -575,8 +584,8 @@ async function money(db, from, to, scope = 'all') {
   const { rows: neg } = await db.query(`SELECT o.order_id, o.order_number, c.display_name, (pc.data->>'revenue')::numeric AS revenue, (pc.data->>'gp')::numeric AS gp, (pc.data->>'margin')::numeric AS margin,
       (pc.data->>'total')::numeric AS cost, (pc.data->>'est_total')::numeric AS est_cost, pc.stage
     FROM profit_cache pc JOIN orders o USING (order_id) JOIN customers c ON c.customer_id = o.customer_id
-    WHERE o.status <> 'cancelled' AND ${sq} AND ((pc.data->>'gp')::numeric < 0 OR ((pc.data->>'est_total')::numeric > 0 AND (pc.data->>'total')::numeric > (pc.data->>'est_total')::numeric * 1.15))
-    ORDER BY (pc.data->>'gp')::numeric LIMIT 50`, q);
+    WHERE o.status <> 'cancelled' AND ${sq} AND (COALESCE((pc.data->>'gp')::numeric, (pc.data->>'gp_known')::numeric) < 0 OR ((pc.data->>'est_total')::numeric > 0 AND (pc.data->>'total')::numeric > (pc.data->>'est_total')::numeric * 1.15))
+    ORDER BY COALESCE((pc.data->>'gp')::numeric, (pc.data->>'gp_known')::numeric) LIMIT 50`, q);
   const { rows: [sync] } = await db.query('SELECT max(created_at) AS at FROM qbo_sync_log WHERE succeeded').catch(() => ({ rows: [{ at: null }] }));
   const { rows: [conn] } = await db.query('SELECT count(*)::int AS n, max(ar_checked_at) AS ar_checked FROM qbo_connection').catch(() => ({ rows: [{ n: 0, ar_checked: null }] }));
   const ard = { value: conn.ar_checked };
@@ -668,6 +677,8 @@ async function exceptions(db, { today = D.today() } = {}) {
   const add2 = (x) => list.push(x);
   const bd = await bdSettings(db);
   const q = async (sql, params = []) => (await db.query(sql, params).catch((err) => { console.error('exceptions', err.message); return { rows: [] }; })).rows;
+  // Scrap alert limit from Cost setup (finding 11); none set = no scrap exceptions.
+  const scrapPct = (await require('./job-cost').settings(db)).alerts.scrapPct;
   for (const r of await q(`SELECT o.order_id, o.order_number, c.display_name, t.pre_tax_total AS amount, o.created_by, ${LOCAL('now()')} - ${LOCAL('o.created_at')} AS age
       FROM orders o JOIN v_order_totals t USING (order_id) JOIN customers c ON c.customer_id = o.customer_id
       WHERE o.status = 'quote' AND COALESCE(o.quote_expires_on, ${LOCAL('o.created_at')} + 30) >= ${LOCAL('now()')} AND ${LOCAL('now()')} - ${LOCAL('o.created_at')} >= $1
@@ -686,7 +697,7 @@ async function exceptions(db, { today = D.today() } = {}) {
     add2({ key: `short:${r.order_id}`, kind: 'Not enough material', dept: 'Purchasing', severity: 'high', title: `${r.order_number} ${r.display_name}`, action: 'Order coil or change the reservation', link: `/orders/${r.order_id}` });
   }
   for (const r of await q(`SELECT p.po_id, p.po_number, s.name, p.expected_on FROM purchase_orders p JOIN suppliers s USING (supplier_id)
-      WHERE p.status IN ('approved', 'sent', 'acknowledged', 'partially_received', 'in_transit') AND p.expected_on < ${LOCAL('now()')}`)) {
+      WHERE p.status IN ('approved', 'sent', 'acknowledged', 'partial', 'in_transit') AND p.expected_on < ${LOCAL('now()')}`)) {
     add2({ key: `po_late:${r.po_id}:${iso(new Date(r.expected_on))}`, kind: 'Purchase order late', dept: 'Purchasing', severity: 'medium', title: `${r.po_number} ${r.name}: expected ${iso(new Date(r.expected_on))}`, action: 'Call the supplier; update the date', link: `/purchasing/orders/${r.po_id}` });
   }
   for (const r of await q(`SELECT o.order_id, o.order_number, c.display_name, o.deposit_balance FROM orders o JOIN customers c USING (customer_id)
@@ -718,13 +729,14 @@ async function exceptions(db, { today = D.today() } = {}) {
       WHERE o.status = 'ready' AND o.fulfillment = 'pickup' AND o.ready_at < now() - interval '3 days'`)) {
     add2({ key: `pickup:${r.order_id}`, kind: 'Ready, not picked up', dept: 'Office', severity: r.days > 14 ? 'medium' : 'low', title: `${r.order_number} ${r.display_name}: ready ${r.days} days`, action: 'Call to set a pickup', link: '/pickups' });
   }
-  for (const r of await q(`SELECT o.order_id, o.order_number, c.display_name, (pc.data->>'gp')::numeric AS gp, (pc.data->>'margin')::numeric AS margin FROM profit_cache pc JOIN orders o USING (order_id)
-      JOIN customers c ON c.customer_id = o.customer_id WHERE o.status <> 'cancelled' AND (pc.data->>'gp')::numeric < 0 AND o.updated_at > now() - interval '120 days'`)) {
+  for (const r of await q(`SELECT o.order_id, o.order_number, c.display_name, COALESCE((pc.data->>'gp')::numeric, (pc.data->>'gp_known')::numeric) AS gp,
+      COALESCE((pc.data->>'margin')::numeric, round((pc.data->>'gp_known')::numeric / NULLIF((pc.data->>'revenue')::numeric, 0) * 100, 1)) AS margin FROM profit_cache pc JOIN orders o USING (order_id)
+      JOIN customers c ON c.customer_id = o.customer_id WHERE o.status <> 'cancelled' AND COALESCE((pc.data->>'gp')::numeric, (pc.data->>'gp_known')::numeric) < 0 AND o.updated_at > now() - interval '120 days'`)) {
     add2({ key: `loss:${r.order_id}`, kind: 'Job losing money', dept: 'Management', severity: 'high', title: `${r.order_number} ${r.display_name}: ${r.margin}% margin`, action: 'Check the job cost', link: `/orders/${r.order_id}#profit`, sensitive: true });
   }
   for (const r of await q(`SELECT o.order_id, o.order_number, c.display_name, sum(r.scrap_lf) AS scrap, sum(r.lf_used) AS lf FROM production_runs r JOIN order_items oi USING (order_item_id) JOIN orders o USING (order_id)
-      JOIN customers c ON c.customer_id = o.customer_id WHERE r.run_at > now() - interval '30 days' GROUP BY 1, 2, 3 HAVING sum(r.lf_used) > 0 AND sum(r.scrap_lf) / sum(r.lf_used) > 0.1`)) {
-    add2({ key: `waste:${r.order_id}`, kind: 'High scrap on a job (over 10%)', dept: 'Production', severity: 'medium', title: `${r.order_number} ${r.display_name}: ${r1((r.scrap / r.lf) * 100)}% scrap`, action: 'Find the cause; report a remake if needed', link: `/orders/${r.order_id}` });
+      JOIN customers c ON c.customer_id = o.customer_id WHERE r.run_at > now() - interval '30 days' GROUP BY 1, 2, 3 HAVING $1::numeric IS NOT NULL AND sum(r.lf_used) > 0 AND sum(r.scrap_lf) / sum(r.lf_used) * 100 > $1`, [scrapPct])) {
+    add2({ key: `waste:${r.order_id}`, kind: `High scrap on a job (over ${scrapPct}%)`, dept: 'Production', severity: 'medium', title: `${r.order_number} ${r.display_name}: ${r1((r.scrap / r.lf) * 100)}% scrap`, action: 'Find the cause; report a remake if needed', link: `/orders/${r.order_id}` });
   }
   for (const r of await q(`SELECT d.downtime_id, w.name, d.starts_at, d.reason FROM work_center_downtime d JOIN work_centers w USING (work_center_id) WHERE d.kind = 'maintenance' AND d.starts_at BETWEEN now() AND now() + interval '14 days'`)) {
     add2({ key: `maint:${r.downtime_id}`, kind: 'Machine maintenance coming up', dept: 'Production', severity: 'low', title: `${r.name}: ${new Date(r.starts_at).toLocaleDateString('en-US', { timeZone: TZ })} ${r.reason || ''}`, action: 'Plan work around it', link: '/schedule/downtime' });

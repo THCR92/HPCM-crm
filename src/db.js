@@ -12,7 +12,8 @@ const connectionString = process.env.DATABASE_URL || 'postgres://hpcm:hpcm@local
 const pool = new Pool({
   connectionString,
   // Every connection works inside the hpcm schema (the triggers rely on it too).
-  options: '-c search_path=hpcm,public',
+  // Shop time (finding 8): current_date and ::date casts are Denver days, like the reports.
+  options: '-c search_path=hpcm,public -c timezone=America/Denver',
   ssl: process.env.DATABASE_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
 });
 

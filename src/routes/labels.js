@@ -480,7 +480,7 @@ router.post('/orders/:id(\\d+)/pack/complete', need('production'), async (req, r
 // Pickup and delivery: scan the whole-order label as it leaves the shop.
 // ---------------------------------------------------------------------------
 const HANDOFF_FROM = ['confirmed', 'in_production', 'ready'];
-const canHandoff = () => can('production') || can('quotes');
+const canHandoff = () => require('../order-status').canRelease(can);
 
 router.get('/orders/:id(\\d+)/handoff', async (req, res) => {
   if (!canHandoff()) return res.status(403).send('Not allowed');
@@ -520,7 +520,6 @@ router.get('/orders/:id(\\d+)/handoff', async (req, res) => {
           <option value="delivery" ${method === 'delivery' ? 'selected' : ''}>Delivered</option></select></label>
         <label>Received by<input name="received_by" placeholder="Name of the person who took it" autofocus></label>
         <label class="span2">Note<input name="note" placeholder="Truck, trailer, anything missing…"></label>
-        ${unchecked ? html`<label class="check span2"><input type="checkbox" name="skip_check" value="1"> Send it without every bundle checked</label>` : ''}
         ${o.status !== 'ready' ? html`<label class="check span2"><input type="checkbox" name="tick_all" value="1"> It's all made: tick any lines not ticked Done</label>` : ''}
         <div class="span2 actions"><button class="btn primary big-btn">${method === 'delivery' ? 'Mark delivered' : 'Mark picked up'}</button></div>
       </form>` : html`<p class="muted">This order is ${o.status}.</p>`}
@@ -543,10 +542,6 @@ router.post('/orders/:id(\\d+)/handoff', async (req, res) => {
     const missing = await proof.blockingPhotos(orderId);
     if (missing.length) return back(proof.missingText(missing));
   }
-  const bundles = (await orderLines(orderId)).flatMap((l) => l.bundles);
-  if (bundles.some((b) => !b.packed_at) && req.body.skip_check !== '1') {
-    return back('Some bundles haven\'t been checked. Check them, or tick "Send it without every bundle checked".');
-  }
   const { rows: openShips } = await query(`SELECT shipment_id FROM shipments WHERE order_id = $1 AND status IN ('planned', 'scheduled', 'loaded', 'out', 'arrived') ORDER BY ship_no`, [orderId]);
   if (openShips.length) return res.redirect(`/shipments/${openShips[0].shipment_id}?error=${encodeURIComponent('This order has a shipment open. Hand it over here instead.')}`);
   const method = req.body.method === 'delivery' ? 'delivery' : 'pickup';
@@ -556,12 +551,12 @@ router.post('/orders/:id(\\d+)/handoff', async (req, res) => {
   await tx(async (db) => {
     // Not out the door on credit hold, without the deposit, with a change waiting or work
     // orders not finished: the same checks as the order page (src/order-status.js).
-    await require('../order-status').finishChecks(db, orderId, userName(), { tickAll: req.body.tick_all === '1' });
+    await require('../order-status').finishChecks(db, orderId, userName(), { tickAll: req.body.tick_all === '1', leaving: true });
     await db.query(`UPDATE orders SET status = 'completed', completed_at = COALESCE(completed_at, now()),
         completed_by = COALESCE(completed_by, $2), handed_off_at = now(), handed_off_by = $2, handoff_method = $3,
         received_by = $4, handoff_note = $5, updated_by = $2,
         delivered_on = (now() AT TIME ZONE 'America/Denver')::date
-      WHERE order_id = $1`, [orderId, userName(), method, clean(req.body.received_by), clean(req.body.note)]);
+      WHERE order_id = $1 AND status IN ('confirmed', 'in_production', 'ready')`, [orderId, userName(), method, clean(req.body.received_by), clean(req.body.note)]);
     await syncOrderSupplies(db, orderId, userName());
     await require('../reservations').sync(db, orderId, userName(), null);
     await require('../dispatch').recordHandoff(db, orderId, method, clean(req.body.received_by), clean(req.body.note), userName());

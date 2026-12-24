@@ -127,7 +127,9 @@ async function suggestions({ customerId = null } = {}) {
   const { rows: pays } = await query(`SELECT d.customer_id, p.paid_on, p.amount FROM ar_payments p
     JOIN ar_docs d ON d.kind = 'invoice' AND d.qbo_id = p.qbo_invoice WHERE d.customer_id = ANY($1)`, [ids]);
   const { rows: cancels } = await query(`SELECT customer_id, count(*)::int AS n FROM orders WHERE customer_id = ANY($1)
-    AND status = 'cancelled' AND ordered_on IS NOT NULL AND updated_at > now() - interval '1 year' GROUP BY customer_id`, [ids]);
+    AND status = 'cancelled' AND approved_at IS NOT NULL AND updated_at > now() - interval '1 year' GROUP BY customer_id`, [ids]);
+  // Only orders cancelled after they were made (approved_at set) count; a cancelled quote never
+  // was an order (finding 7: ordered_on is filled in on every quote).
   const group = (rows) => rows.reduce((m, r) => m.set(r.customer_id, [...(m.get(r.customer_id) || []), r]), new Map());
   const docsBy = group(docs);
   const paysBy = group(pays);

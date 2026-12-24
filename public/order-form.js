@@ -482,7 +482,7 @@
     const note = () => { const el = root.querySelector('#delivery-note'); if (el) el.textContent = deliveryNote; };
     if (!atJob(h.fulfillment)) {
       // Back to pickup: drop a delivery charge we filled in.
-      if (deliveryAuto !== null && Number(h.delivery_charge) === deliveryAuto) setDelivery('');
+      if (deliveryAuto !== null && !h.delivery_charge_manual && Number(h.delivery_charge) === deliveryAuto) setDelivery('');
       deliveryNote = '';
       return note();
     }
@@ -499,7 +499,8 @@
         // Customers see the charge, not the rate schedule (Tyler 2026-12-23).
         deliveryNote = `${onSite ? 'We\'ll bring the roll former to the job address. ' : ''}About ${d.miles} miles from our shop: ${onSite ? 'trip charge, same as delivery,' : 'delivery'} $${d.charge.toFixed(2)}${portal ? '.' : ' ($50 up to 10 miles; farther, $50 plus $0.55 a mile for the round-trip miles past 10).'}`;
         // Staff can change it; a customer's quote always gets the figured charge.
-        if (portal || !Number(h.delivery_charge) || Number(h.delivery_charge) === deliveryAuto) setDelivery(d.charge);
+        // A charge the office typed (even $0, waived) stays (finding 6).
+        if (portal || (!h.delivery_charge_manual && (!Number(h.delivery_charge) || Number(h.delivery_charge) === deliveryAuto))) setDelivery(d.charge);
         deliveryAuto = d.charge;
       } else deliveryNote = d.error;
     } catch (err) { deliveryNote = 'Couldn\'t figure the delivery charge right now; the office will set it.'; }
@@ -571,7 +572,7 @@
           value="${esc(h.setup_charge ?? '')}" placeholder="${setupFee.toFixed(2)}"
           title="With standing seam or Board &amp; Batten. Blank = the standard $${setupFee.toFixed(2)}; 0 = no setup fee."></span></label>
         ${discountField()}
-        ${moneyField('deposit_amount', 'Deposit received')}
+        ${Number(h.deposit_amount) ? `<p class="muted small">Deposit received: $${Number(h.deposit_amount).toFixed(2)} (recorded on the order page).</p>` : ''}
         <label>Sales tax<span class="row"><input data-h="tax_rate" type="number" step="0.001" min="0" max="99"
           value="${esc(h.tax_rate ?? '')}"><span class="unit">%</span></span></label>
         <label class="check"><input type="checkbox" data-h="tax_exempt" ${h.tax_exempt ? 'checked' : ''}> Tax exempt</label>
@@ -978,6 +979,8 @@
     const t = e.target;
     dirty = true;
     if (t.dataset.h) state.header[t.dataset.h] = t.type === 'checkbox' ? t.checked : t.value;
+    // Typing a delivery charge (0 = waived) keeps it; clearing the box lets the miles figure it.
+    if (t.dataset.h === 'delivery_charge') state.header.delivery_charge_manual = t.value.trim() !== '';
     if (t.dataset.h === 'discount_kind' || t.dataset.h === 'discount_input') syncDiscount(t);
     if (t.dataset.h === 'need_by') {
       const note = root.querySelector('#need-by-note');

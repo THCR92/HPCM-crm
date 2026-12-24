@@ -129,7 +129,7 @@ router.get('/work-orders/:id(\\d+)', async (req, res) => {
     </div>
     ${req.query.error ? html`<div class="alert no-print">${req.query.error}</div>` : ''}
     ${w.status === 'on_hold' ? html`<div class="alert">On hold: ${w.hold_reason} (${w.hold_by}, ${dt(w.hold_at)})</div>` : ''}
-    ${missing.length ? html`<div class="alert">Needs a drawing (and size) before it can start: ${missing.map((m) => `line ${m.line_no} ${m.name}`).join(', ')}.</div>` : ''}
+    ${missing.length ? html`<div class="alert">${require('../specs').message(missing, 'before it can start')}</div>` : ''}
     ${lines.some((l) => held.has(Number(l.order_item_id))) ? html`<div class="alert">A change order is waiting on line ${lines.filter((l) => held.has(Number(l.order_item_id))).map((l) => l.line_no).join(', ')}: don't cut ${lines.filter((l) => held.has(Number(l.order_item_id))).length === 1 ? 'it' : 'them'} until it's approved.</div>` : ''}
     <div class="card"><dl class="details">
       <dt>Order</dt><dd><a href="/orders/${w.order_id}">${w.order_number}</a> · ${o.customer_name}${o.job_name ? ` · ${o.job_name}` : ''}${o.po_number ? ` · PO ${o.po_number}` : ''}</dd>

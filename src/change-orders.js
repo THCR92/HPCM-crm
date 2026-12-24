@@ -90,6 +90,24 @@ async function refresh(db, co) {
   return co;
 }
 
+// The change order was changed after it was written (a drawing added or taken off): any customer
+// OK or shop sign-off was for what it said before, so they are cleared and asked for again (finding
+// 20). What was cleared is kept in change_order_events.
+async function modified(db, coId, who, what) {
+  const { rows: [c] } = await db.query(`SELECT customer_ok_by, customer_ok_at, customer_ok_method, production_ack_by, production_ack_at
+    FROM change_orders WHERE change_order_id = $1 FOR UPDATE`, [coId]);
+  const cleared = [];
+  if (c.customer_ok_at) cleared.push(`customer OK from ${c.customer_ok_by} (${METHODS[c.customer_ok_method] || c.customer_ok_method || 'recorded'}, ${when(c.customer_ok_at)})`);
+  if (c.production_ack_at) cleared.push(`shop sign-off by ${c.production_ack_by} (${when(c.production_ack_at)})`);
+  if (!cleared.length) return false;
+  await db.query(`UPDATE change_orders SET customer_ok_by = NULL, customer_ok_at = NULL, customer_ok_method = NULL, customer_ok_note = NULL,
+      customer_ok_recorded_by = NULL, production_ack_by = NULL, production_ack_at = NULL, production_ack_note = NULL
+    WHERE change_order_id = $1`, [coId]);
+  await db.query(`INSERT INTO change_order_events (change_order_id, action, detail, performed_by) VALUES ($1, 'signoffs_cleared', $2, $3)`,
+    [coId, `${what}; cleared ${cleared.join(' and ')}`, who]);
+  return true;
+}
+
 // The change list rows for a diff.
 async function addLines(db, coId, changes) {
   const { rows: [{ n }] } = await db.query('SELECT COALESCE(max(sort), 0)::int AS n FROM change_order_lines WHERE change_order_id = $1', [coId]);
@@ -130,7 +148,7 @@ async function propose(orderId, body, who) {
     }
     await tx(async (db) => {
       for (const c of light) {
-        await db.query(`UPDATE orders SET ${c.field} = $2, updated_by = $3 WHERE order_id = $1`, [orderId, trial.after.order[c.field], who]);
+        await db.query(`UPDATE orders SET ${c.field} = $2, updated_by = $3, edit_version = edit_version + 1 WHERE order_id = $1`, [orderId, trial.after.order[c.field], who]);
         await db.query(`INSERT INTO order_edits (order_id, rev_no, field, field_label, previous, revised, edited_by)
           VALUES ($1, $2, $3, $4, $5, $6, $7)`, [orderId, o.current_rev, c.field, c.field_label, c.previous, c.revised, who]);
       }
@@ -188,6 +206,7 @@ async function drawingAdded(attachmentId, orderId, { who, reason = '' }) {
     await db.query('UPDATE order_attachments SET change_order_id = $2 WHERE attachment_id = $1', [attachmentId, co.change_order_id]);
     await addLines(db, co.change_order_id, [{ action: 'drawing', field: 'add', field_label: 'Drawing added', previous: '',
       revised: a.filename, order_item_id: a.order_item_id, line_label: a.line_no ? `Line ${a.line_no}` : 'Whole order', spec: true }]);
+    await modified(db, co.change_order_id, who, `Drawing ${a.filename} added`);
     if (co.kind === 'change') await db.query('UPDATE change_orders SET needs_customer = true WHERE change_order_id = $1', [co.change_order_id]);
     await refresh(db, co);
     return co.change_order_id;
@@ -207,6 +226,7 @@ async function retireDrawing(attachmentId, orderId, { who, reason = '' }) {
     await db.query('UPDATE order_attachments SET retire_change_order_id = $2 WHERE attachment_id = $1', [attachmentId, co.change_order_id]);
     await addLines(db, co.change_order_id, [{ action: 'drawing', field: 'retire', field_label: 'Drawing removed', previous: a.filename,
       revised: '', order_item_id: a.order_item_id, line_label: a.line_no ? `Line ${a.line_no}` : 'Whole order', spec: true }]);
+    await modified(db, co.change_order_id, who, `Drawing ${a.filename} taken off`);
     if (co.kind === 'change') await db.query('UPDATE change_orders SET needs_customer = true WHERE change_order_id = $1', [co.change_order_id]);
     await refresh(db, co);
     return co.change_order_id;
@@ -301,6 +321,10 @@ async function approve(orderId, coId, who) {
     throw new UserError(`The order changed since this was written (it's Rev ${o.current_rev} now). Withdraw it and make the change again.`);
   }
   const finish = async (db) => {
+    // The changed order must still have every manufacturing spec (finding 18).
+    const Specs = require('./specs');
+    const specMsg = Specs.message(await Specs.missing(db, { orderId }), 'before this change can be approved');
+    if (specMsg) throw new UserError(specMsg);
     // More money owed: credit and margin again at the new total (integrity review, Tyler 2026-12-22).
     const { rows: [t] } = await db.query('SELECT grand_total FROM v_order_totals WHERE order_id = $1', [orderId]);
     if (Number(t.grand_total) > Number(co.total_before) + 0.004) {
@@ -439,6 +463,7 @@ function portalBox(o, co, lines, { canAnswer, prices }) {
 }
 
 module.exports = {
+  modified,
   UserError, Preview, DISPOSITIONS, METHODS, CUT, cutStates, openFor, linesOf, heldLines, propose, drawingAdded, retireDrawing,
   acknowledge, customerOk, customerDeclined, close, approve, waitingOn, stage, refresh, staffBox, portalBox, changeTable, load, date,
 };

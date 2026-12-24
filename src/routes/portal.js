@@ -559,23 +559,10 @@ router.post('/portal/orders/:id(\\d+)/place', signedIn, async (req, res) => {
   if (o.status !== 'quote' || expiredQuote(o) || !hpcmOk(o) || o.customer_decision !== 'approved') {
     return back('This quote isn\'t ready to order. Check where it is above, or call us.');
   }
-  const noRib = [...new Set(o.sections.flatMap((sec) => sec.items).filter((i) => i.has_rib && !i.rib).map((i) => i.product_name))];
-  if (noRib.length) {
-    return back(`Pick Flat, Bead rib or Striations on ${noRib.join(', ')}. ${canEdit(l, o) ? 'Edit the quote to add it (it comes back to us to check), or call' : 'Call'} us at ${SHOP_PHONE}.`);
-  }
-  const noPitch = [...new Set(o.sections.flatMap((sec) => sec.items).filter((i) => i.needs_pitch > 0 && !i.pitch).map((i) => i.product_name))];
-  if (noPitch.length) {
-    return back(`The roof pitch is missing on ${noPitch.join(', ')}. ${canEdit(l, o) ? 'Edit the quote to add it (it comes back to us to check), or call' : 'Call'} us at ${SHOP_PHONE}.`);
-  }
-  // Made-to-fit items (chimney caps) need their size and a drawing on the line (Tyler 2026-11-19).
-  const noDims = [...new Set(o.sections.flatMap((sec) => sec.items).filter((i) => i.needs_dims && (!i.dims || !i.has_drawing)).map((i) => i.product_name))];
-  const noDrawing = [...new Set(o.sections.flatMap((sec) => sec.items).filter((i) => i.needs_drawing && !i.has_drawing).map((i) => i.product_name))];
-  if (noDrawing.length) {
-    return back(`${noDrawing.join(', ')} needs a drawing uploaded to its line. ${canEdit(l, o) ? 'Edit the quote to add it (it comes back to us to check), or call' : 'Call'} us at ${SHOP_PHONE}.`);
-  }
-  if (noDims.length) {
-    return back(`${noDims.join(', ')} needs its size (top and side height) and a drawing uploaded to its line. ${canEdit(l, o) ? 'Edit the quote to add them (it comes back to us to check), or call' : 'Call'} us at ${SHOP_PHONE}.`);
-  }
+  // The same spec list the shop uses (src/specs.js, finding 18).
+  const Specs = require('../specs');
+  const specMsg = Specs.message(await Specs.missing({ query }, { orderId: id }), 'first');
+  if (specMsg) return back(`${specMsg} ${canEdit(l, o) ? 'Edit the quote to add it (it comes back to us to check), or call' : 'Call'} us at ${SHOP_PHONE}.`);
   const who = `${l.full_name} (${l.email})`;
   const note = String(b.note || '').trim().slice(0, 2000) || null;
   const po = String(b.po_number || '').trim().slice(0, 100) || null;
@@ -950,6 +937,7 @@ async function savePortalQuote(l, existing, body, keys = null) {
     tax_exempt: existing ? existing.tax_exempt : null,
     customer_memo: existing ? existing.customer_memo : null,
     internal_notes: note ? `Customer note: ${note}` : null,
+    edit_version: body.edit_version,
     sections,
   };
   const id = await saveOrder(existing ? existing.order_id : null, header, {

@@ -200,8 +200,9 @@ router.post('/orders/:id(\\d+)/remakes', need('production', 'status', 'costs'), 
 });
 
 router.get('/remakes', need('costs', 'production'), async (req, res) => {
-  const from = req.query.from || new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10);
-  const to = req.query.to || new Date().toISOString().slice(0, 10);
+  const D = require('../denver');
+  const from = req.query.from || D.today(new Date(Date.now() - 365 * 86400000));
+  const to = req.query.to || D.today();
   const { rows } = await query(`SELECT n.*, s.label AS cause, o.order_number, c.display_name FROM nonconformances n JOIN scrap_reasons s ON s.code = n.cause_code
     JOIN orders o USING (order_id) JOIN customers c USING (customer_id) WHERE n.opened_at::date BETWEEN $1 AND $2 ORDER BY n.opened_at DESC`, [from, to]);
   const costs = new Map();
@@ -397,8 +398,9 @@ const FILTERS = { customer_type: 'c.customer_type::text', fulfillment: 'o.fulfil
 // Brings the report numbers up to date for orders that changed since they were last worked out.
 async function refreshStale(limit = 200) {
   const { rows } = await query(`SELECT o.order_id FROM orders o LEFT JOIN profit_cache pc USING (order_id)
-    WHERE o.status <> 'quote' AND (pc.order_id IS NULL OR (o.cost_finalized_at IS NULL AND (pc.computed_at < o.updated_at OR pc.computed_at < now() - interval '1 day')))
-    ORDER BY o.order_id DESC LIMIT $1`, [limit]);
+    WHERE o.status <> 'quote' AND (pc.order_id IS NULL OR (pc.data->>'v') IS DISTINCT FROM $2
+      OR (o.cost_finalized_at IS NULL AND (pc.computed_at < o.updated_at OR pc.computed_at < now() - interval '1 day')))
+    ORDER BY (pc.order_id IS NULL OR (pc.data->>'v') IS DISTINCT FROM $2) DESC, o.order_id DESC LIMIT $1`, [limit, String(JC.CACHE_VERSION)]);
   for (const r of rows) {
     try { await tx((db) => JC.refresh(db, r.order_id)); } catch (err) { console.error('profit refresh', r.order_id, err.message); }
   }
@@ -413,29 +415,39 @@ async function reportRows(q, from, to) {
   if (q.key) { params.push(q.key); where.push(`(${g[1]}) = $${params.length}`); }
   const { rows } = await query(`SELECT ${g[1]} AS key, count(DISTINCT l.order_id)::int AS orders, sum(l.revenue) AS revenue, sum(l.material) AS material, sum(l.cost) AS cost,
       sum(l.est_cost) AS est_cost, sum(l.cost) FILTER (WHERE l.est_cost IS NOT NULL) AS cost_with_est, sum(l.scrap_cost) AS scrap, sum(l.remake_cost) AS remake,
-      sum(l.hours) AS hours, bool_or(l.missing) AS missing, min(l.order_id) AS any_order
+      sum(l.hours) AS hours, bool_or(l.missing) AS missing, min(l.order_id) AS any_order,
+      COALESCE(sum(l.revenue) FILTER (WHERE NOT l.missing), 0) AS costed_revenue, COALESCE(sum(l.cost) FILTER (WHERE NOT l.missing), 0) AS costed_cost,
+      count(DISTINCT l.order_id) FILTER (WHERE l.missing)::int AS missing_orders
     FROM ${FROM} WHERE ${where.join(' AND ')} GROUP BY 1 ORDER BY sum(l.revenue) - sum(l.cost) DESC NULLS LAST`, params);
+  // Profit and margin only from jobs whose costs are complete (finding 2): a job with a missing
+  // cost would otherwise count that cost as $0. Sales and cost columns still show everything.
   return rows.map((r) => {
-    const gp = Number(r.revenue) - Number(r.cost);
-    return { ...r, gp, margin: Number(r.revenue) > 0 ? (gp / Number(r.revenue)) * 100 : null, variance: r.est_cost === null ? null : Number(r.cost_with_est) - Number(r.est_cost),
-      rev_hr: Number(r.hours) > 0 ? Number(r.revenue) / Number(r.hours) : null, gp_hr: Number(r.hours) > 0 ? gp / Number(r.hours) : null };
+    const hasCosted = Number(r.costed_revenue) > 0;
+    const gp = hasCosted ? Number(r.costed_revenue) - Number(r.costed_cost) : null;
+    return { ...r, gp, margin: hasCosted ? (gp / Number(r.costed_revenue)) * 100 : null, uncosted: Number(r.revenue) - Number(r.costed_revenue), variance: r.est_cost === null ? null : Number(r.cost_with_est) - Number(r.est_cost),
+      rev_hr: Number(r.hours) > 0 ? Number(r.revenue) / Number(r.hours) : null, gp_hr: Number(r.hours) > 0 && gp !== null && !r.missing ? gp / Number(r.hours) : null };
   });
 }
 const total = (rows) => {
-  const t = { key: 'All', orders: null, revenue: 0, material: 0, cost: 0, scrap: 0, remake: 0, hours: 0, variance: 0, missing: false };
-  for (const r of rows) { for (const k of ['revenue', 'material', 'cost', 'scrap', 'remake', 'hours']) t[k] += Number(r[k]) || 0; t.variance += Number(r.variance) || 0; t.missing = t.missing || r.missing; }
-  t.gp = t.revenue - t.cost; t.margin = t.revenue > 0 ? (t.gp / t.revenue) * 100 : null;   // weighted: total profit / total sales
-  t.rev_hr = t.hours > 0 ? t.revenue / t.hours : null; t.gp_hr = t.hours > 0 ? t.gp / t.hours : null;
+  const t = { key: 'All', orders: null, revenue: 0, material: 0, cost: 0, scrap: 0, remake: 0, hours: 0, variance: 0, missing: false, costed_revenue: 0, costed_cost: 0, uncosted: 0 };
+  for (const r of rows) {
+    for (const k of ['revenue', 'material', 'cost', 'scrap', 'remake', 'hours', 'costed_revenue', 'costed_cost', 'uncosted']) t[k] += Number(r[k]) || 0;
+    t.variance += Number(r.variance) || 0; t.missing = t.missing || r.missing;
+  }
+  // Weighted (total profit / total sales), over jobs with complete costs only.
+  t.gp = t.costed_revenue > 0 ? t.costed_revenue - t.costed_cost : null; t.margin = t.costed_revenue > 0 ? (t.gp / t.costed_revenue) * 100 : null;
+  t.rev_hr = t.hours > 0 ? t.revenue / t.hours : null; t.gp_hr = t.hours > 0 && !t.missing && t.gp !== null ? t.gp / t.hours : null;
   return t;
 };
-const COLS = [['orders', 'Orders'], ['revenue', 'Sales'], ['material', 'Material'], ['cost', 'Total cost'], ['gp', 'Gross profit'], ['margin', 'Margin'], ['variance', 'Over estimate'],
+const COLS = [['orders', 'Orders'], ['revenue', 'Sales'], ['material', 'Material'], ['cost', 'Total cost'], ['gp', 'Gross profit (complete costs)'], ['margin', 'Margin (complete costs)'],
+  ['uncosted', 'Sales with costs missing'], ['variance', 'Over estimate'],
   ['scrap', 'Scrap'], ['remake', 'Remakes'], ['hours', 'Shop hours'], ['rev_hr', 'Sales / shop hour'], ['gp_hr', 'Profit / shop hour']];
 const cell = (k, v) => (v === null || v === undefined ? '—' : k === 'margin' ? pct(v) : k === 'orders' ? v : k === 'hours' ? Number(v).toFixed(1) : money(v));
 
 router.get('/reports/profit', need('costs'), async (req, res) => {
   const q = req.query;
   if (q.refresh === '1') await refreshStale(2000); else if (!q.csv) await refreshStale(25);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = require('../denver').today();   // Denver day (finding 8)
   const from = q.from || `${today.slice(0, 4)}-01-01`; const to = q.to || today;
   const group = GROUPS[q.group] ? q.group : 'customer';
   const rows = await reportRows({ ...q, group }, from, to);
@@ -468,7 +480,8 @@ router.get('/reports/profit', need('costs'), async (req, res) => {
       <button class="btn primary">Show</button> <a class="btn" href="?${qs({ ...q, csv: '1' })}">Download spreadsheet</a> <a class="btn" href="?${qs({ ...q, refresh: '1' })}">Recalculate all</a>
     </form>
     ${q.key ? html`<p>Showing only <strong>${q.key}</strong>. <a href="/reports/profit?${qs({ ...q, key: '', group: q.drill_from || 'customer', drill_from: '' })}">Show all</a></p>` : ''}
-    ${tot.missing ? html`<p class="alert warn">Some jobs have costs missing (marked ⚠), so their profit is too high. Set rates under <a href="/cost-setup">Cost setup</a>.</p>` : ''}
+    ${tot.missing ? html`<p class="alert warn">Some jobs have costs missing (marked ⚠). Their sales are counted, but they are left out of gross profit and margin
+      (${money(tot.uncosted)} of sales), so missing costs never count as $0. Set rates under <a href="/cost-setup">Cost setup</a>.</p>` : ''}
     <table class="report"><thead><tr><th>${GROUPS[group][0]}</th>${COLS.map(([, l]) => html`<th class="num">${l}</th>`)}</tr></thead><tbody>
       ${rows.map((r) => html`<tr><td><a href="${drill(r)}">${r.key}</a>${r.missing ? ' ⚠' : ''}</td>${COLS.map(([k]) => html`<td class="num">${cell(k, r[k])}</td>`)}</tr>`)}
       <tr class="strong"><td>Total</td>${COLS.map(([k]) => html`<td class="num">${k === 'orders' ? '' : cell(k, tot[k])}</td>`)}</tr>

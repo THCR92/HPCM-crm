@@ -101,7 +101,7 @@ function machineParts(rate, overheadOn) {
 
 // ---- revenue --------------------------------------------------------------------------------
 async function revenue(db, orderId) {
-  const { rows: [o] } = await db.query(`SELECT o.order_id, o.order_number, o.status::text AS status, o.tax_exempt, t.tax_rate, t.lines_subtotal, t.discount_amount,
+  const { rows: [o] } = await db.query(`SELECT o.order_id, o.order_number, o.status::text AS status, t.tax_exempt, t.tax_rate, t.lines_subtotal, t.discount_amount,
       t.delivery_charge, t.setup_charge, t.pre_tax_total, t.tax_amount, t.deposit_amount, o.deposit_invoice_amount
     FROM orders o JOIN v_order_totals t USING (order_id) WHERE o.order_id = $1`, [orderId]);
   if (!o) throw new CostError('Order not found.');
@@ -109,7 +109,8 @@ async function revenue(db, orderId) {
   // Credit memos in QuickBooks numbered for this order (HP-10087-C, ...): their total less tax.
   const { rows: [cm] } = await db.query(`SELECT COALESCE(sum(total), 0) AS a FROM ar_docs WHERE kind = 'credit_memo' AND NOT COALESCE(voided, false)
     AND (doc_number = $1 OR doc_number LIKE $1 || '-%')`, [o.order_number]);
-  const taxFactor = o.tax_exempt ? 1 : 1 + Number(o.tax_rate || 0);
+  // tax_rate is stored as a percent (5 = 5%), finding 1.
+  const taxFactor = o.tax_exempt ? 1 : 1 + Number(o.tax_rate || 0) / 100;
   const memo = r2(Number(cm.a) / taxFactor);
   const gross = o.status === 'cancelled' ? 0 : Number(o.pre_tax_total);
   return {
@@ -584,6 +585,8 @@ function alertsFor(est, act, s) {
 }
 
 // ---- report cache ---------------------------------------------------------------------------
+// Bumped when what the cache holds changes; older rows are worked out again by refreshStale.
+const CACHE_VERSION = 2;
 async function refresh(db, orderId) {
   const p = await profit(db, orderId);
   const a = p.actual;
@@ -613,7 +616,13 @@ async function refresh(db, orderId) {
   }
   await db.query(`INSERT INTO profit_cache (order_id, computed_at, stage, data) VALUES ($1, now(), $2, $3)
     ON CONFLICT (order_id) DO UPDATE SET computed_at = now(), stage = EXCLUDED.stage, data = EXCLUDED.data`,
-  [orderId, a.stage, { revenue: a.revenue.net, total: a.total, gp: a.gross_profit, margin: a.margin_pct, est_total: p.estimate.total, est_gp: p.estimate.gross_profit,
+  // Profit only counts where the costs are complete (finding 2): an incomplete job's profit is
+  // left out of totals (gp, margin, costed_revenue null) instead of counting missing costs as $0.
+  // gp_known = sales less the costs that ARE known; a negative one is a loss whatever is missing.
+  [orderId, a.stage, { revenue: a.revenue.net, total: a.total, gp: a.complete ? a.gross_profit : null, margin: a.complete ? a.margin_pct : null,
+    costed_revenue: a.complete ? a.revenue.net : null, gp_known: a.gross_profit,
+    est_total: p.estimate.total, est_gp: p.estimate.complete ? p.estimate.gross_profit : null, est_costed_revenue: p.estimate.complete ? p.estimate.revenue.net : null,
+    est_complete: p.estimate.complete, v: CACHE_VERSION,
     est_revenue: p.estimate.revenue.net, scrap: a.scrap ? a.scrap.cost : 0, rework: a.costs.rework, hours: a.hours, material: a.costs.material,
     alerts: p.alerts, complete: a.complete, provisional: Boolean(a.provisional) }]);
   return p;
@@ -663,5 +672,5 @@ async function ncrStep(db, ncrId, step, { who, responsibility = null, resolution
 
 module.exports = {
   CostError, settings, rateTables, laborRate, machineRate, machineParts, revenue, estimate, actual, snapshot, original, finalize, reopen, profit, refresh,
-  openNcr, ncrCost, ncrStep, merge, intersect, peopleOn, VAR_KEYS, alertsFor,
+  openNcr, ncrCost, ncrStep, merge, intersect, peopleOn, VAR_KEYS, alertsFor, CACHE_VERSION,
 };

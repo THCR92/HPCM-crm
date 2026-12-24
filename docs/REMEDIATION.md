@@ -29,31 +29,40 @@ Nothing in this register is Live or Verified yet.
 
 ## Phase 10.7 — findings 1–23
 
+All 23 have a regression test. The 17 new "finding N" tests in test/app.test.js were also run
+against the Phase 10.6 code (commit 1c1cc35): **all 17 failed there**, so each would have caught its
+problem. Findings 1, 3 and 19 are covered by corrected existing tests (noted below).
+
 | # | Severity | Finding | Files | Correction | Regression test | Status |
 |---|---|---|---|---|---|---|
-| 1 | High | Credit memo tax divided by 1+5 | src/job-cost.js:112 | | | Open |
-| 2 | High | Missing costs counted as $0 in profit totals | src/job-cost.js:265-276, exec, profit | | | Open |
-| 3 | High | Exec "Invoiced in QuickBooks" low by every deposit | src/exec.js:107-110 | | | Open |
-| 4 | Medium | Two estimated margins | src/controls.js, src/job-cost.js | | | Open |
-| 5 | Medium | Exec credit exposure differs from order credit check | src/exec.js:168-175, src/controls.js:47-68 | | | Open |
-| 6 | Medium | $0 delivery charge not kept | routes/orders.js:491, public/order-form.js:502 | | | Open |
-| 7 | Medium | Credit suggestions count cancelled quotes | src/credit-suggest.js:131 | | | Open |
-| 8 | Medium | UTC days in profit and dispatch reports | routes/profit.js, routes/dispatch.js | | | Open |
-| 9 | Medium | Printed balance ignores deposit invoice | src/quote-pdf.js:158, routes/orders.js:1220 | | | Open |
-| 10 | Low | Exec skips partly received POs | src/exec.js:195, 689 | | | Open |
-| 11 | Low | Exec ignores slow-moving and scrap settings | src/exec.js:552, 726 | | | Open |
-| 12 | Low | Exec available coil includes quarantine | src/exec.js:184-200 | | | Open |
-| 13 | High | Deposit received bypasses credit permission | src/revisions.js:21 | | | Open |
-| 14 | High | Status box runs side effects on invoiced orders | routes/orders.js:837, 899-929 | | | Open |
-| 15 | High | PO coil receivable/cancellable from Coils page | routes/inventory.js:60-72, src/reservations.js:367-406 | | | Open |
-| 16 | Medium | Quarantine reject keeps footage; runs on non-stock coils | src/purchasing.js:569-583, routes/orders.js:2279 | | | Open |
-| 17 | Medium | Stock runs and shearing skip coil protections | routes/inventory.js:479-500, routes/flatsheets.js:118 | | | Open |
-| 18 | Medium | Change orders skip spec rules | src/change-orders.js:283-345 | | | Open |
-| 19 | Medium | Picked up / Delivered weaker than status box | routes/labels.js:483 | | | Open |
-| 20 | Medium | Customer OK survives change-order edits | src/change-orders.js:179-215 | | | Open |
-| 21 | Medium | Stale edit page saves over approved order | routes/orders.js:516, 747 | | | Open |
-| 22 | Low | Pick 0 starts work order | src/work-orders.js:262-271 | | | Open |
-| 23 | Low | Costs shown with prices permission | routes/supplies.js, routes/inventory.js, dispatch | | | Open |
+| 1 | High | Credit memo tax divided by 1+5 | src/job-cost.js | Divides by 1 + rate/100, and by 1 when the order is tax exempt | "job costing" test: expected values worked out by hand ($22.05 memo at 5% = $21; $105 = $100; exempt = full amount). Old code gave $3.68 | Tested |
+| 2 | High | Missing costs counted as $0 in profit totals | src/job-cost.js, src/exec.js, routes/profit.js, routes/exec.js | Profit and margin are worked out only over orders with complete costs; sales with missing costs are shown separately on every page and CSV; cache version 2 refreshes old rows | "executive" test (margin over complete orders only, uncosted sales $400); "finding 2 + 4" | Tested |
+| 3 | High | Exec "Invoiced in QuickBooks" low by every deposit | src/exec.js | Deposit invoices (-D) count in the QuickBooks total and are shown on their own | "executive" test: $1,430 with $500 in deposit invoices | Tested |
+| 4 | Medium | Two estimated margins | src/controls.js, routes/controls.js, routes/exec.js | Credit and margin uses the job-costing estimate; three named measures (selling margin, estimated manufacturing margin, actual gross margin) defined on the Definitions page | "credit and margin" test (10%); "finding 2 + 4" | Tested |
+| 5 | Medium | Exec credit exposure differs from order credit check | src/controls.js, src/exec.js | One SQL definition (`EXPOSURE_SQL`) used by both | "finding 5" | Tested |
+| 6 | Medium | $0 delivery charge not kept | migration 106, routes/orders.js, public/order-form.js | `delivery_charge_manual`: a typed amount (including 0) is kept; blank is figured | "finding 6" | Tested |
+| 7 | Medium | Credit suggestions count cancelled quotes | src/credit-suggest.js | Only orders cancelled after approval count | "finding 7" | Tested |
+| 8 | Medium | UTC days in profit and dispatch reports | src/db.js, routes/profit.js | Every database connection runs in America/Denver; report defaults use the Denver date | "finding 8" | Tested |
+| 9 | Medium | Printed balance ignores deposit invoice | src/balance.js (new), src/quote-pdf.js, routes/orders.js, src/controls.js | One deposits-paid calculation for the deposit check, order page and PDF | "finding 9" | Tested |
+| 10 | Low | Exec skips partly received POs | src/exec.js | Status name corrected to `partial` | "finding 10-12" | Tested |
+| 11 | Low | Exec ignores slow-moving and scrap settings | src/exec.js, routes/exec.js | Uses the purchasing slow-days setting and the job-costing scrap alert | "finding 10-12" | Tested |
+| 12 | Low | Exec available coil includes quarantine | src/exec.js, routes/exec.js | Available = usable coil less reserved; quarantine shown separately | "finding 10-12" | Tested |
+| 13 | High | Deposit received bypasses credit permission | migration 106, routes/orders.js, src/revisions.js, public/order-form.js | Field removed from the edit form; deposits recorded one at a time (credit permission, method, date, reference for check/card/ACH, note for corrections) in a table that can't be edited or deleted; existing amounts carried over as one row each | "finding 13" | Tested |
+| 14 | High | Status box runs side effects on invoiced orders | routes/orders.js | Refused inside the locked save when invoiced, when the order changed since the page opened, or when it's already that status | "finding 14" | Tested |
+| 15 | High | PO coil receivable/cancellable from Coils page | src/reservations.js, src/purchasing.js, routes/inventory.js | PO coil is received only on the PO; Coils page links there | "finding 15" | Tested |
+| 16 | Medium | Quarantine reject keeps footage; runs on non-stock coils | src/purchasing.js, migration 106 | Reject records a return-to-supplier transaction for the footage, releases reservations, puts the footage back on the PO as coming; runs refused on returned or scrapped coil | "finding 16" | Tested |
+| 17 | Medium | Stock runs and shearing skip coil protections | src/production.js, routes/orders.js, routes/inventory.js, routes/flatsheets.js, migration 106 | One coil check (`Production.protect`) for order runs, stock runs and shearing; shearing is now a production run (cost and usage recorded); stock trim footage uses pieces across the coil | "finding 17" | Tested |
+| 18 | Medium | Change orders skip spec rules | src/specs.js (new), routes/orders.js, routes/portal.js, src/change-orders.js, src/work-orders.js, src/schedule.js | One spec list (pitch, rib, size, drawing) for all four places | "finding 18"; "run on site" test now needs the rib on its change | Tested |
+| 19 | Medium | Picked up / Delivered weaker than status box | src/order-status.js, routes/labels.js, routes/orders.js, src/dispatch.js | Completed, picked up and delivered all need every bundle checked and the length photos; "send without checking" removed; same permission as the status box | "handoff" test rewritten; QuickBooks and "one set of rules" tests updated | Tested |
+| 20 | Medium | Customer OK survives change-order edits | src/change-orders.js, migration 106 | Adding or removing a drawing on an open change order clears the customer OK and shop sign-off; the cleared sign-offs are kept in `change_order_events` | "finding 20" | Tested |
+| 21 | Medium | Stale edit page saves over approved order | migration 106, routes/orders.js, src/change-orders.js, routes/portal.js | `orders.edit_version`; a save from an older page is refused | "finding 21" | Tested |
+| 22 | Low | Pick 0 starts work order | src/work-orders.js | 0 starts nothing; no picking on done or cancelled work orders | "finding 22" | Tested |
+| 23 | Low | Costs shown with prices permission | routes/supplies.js, routes/inventory.js, routes/reports.js, routes/dispatch.js | Costs need the `costs` permission | "finding 23" | Tested |
+
+Behaviour changes people will notice (management decisions recorded in the final report):
+- Marking an order Completed on the order page now needs Pack & check done, like Picked up / Delivered.
+- Deposits are no longer typed on the edit form; they're recorded under "Deposits received" on the order page.
+- A change order can't be approved while the order is missing a pitch, rib finish, size or drawing.
 
 ## Phase 10.8 — findings 24–29, M3, M4
 

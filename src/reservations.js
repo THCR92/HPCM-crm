@@ -364,9 +364,20 @@ async function addIncoming(db, b, who) {
 }
 
 // It arrived: it becomes a coil, and what was reserved on it moves to the coil (up to what came).
+// Coil on a purchase order is received and cancelled on the purchase order only (finding 15):
+// that's where its cost, the PO line and inspection are recorded.
+async function poOf(db, i) {
+  if (!i.po_line_id) return null;
+  const { rows: [p] } = await db.query(`SELECT p.po_id, p.po_number FROM purchase_order_lines l JOIN purchase_orders p USING (po_id)
+    WHERE l.po_line_id = $1`, [i.po_line_id]);
+  return p || { po_number: 'a purchase order' };
+}
+
 async function receiveIncoming(db, incomingId, { tag, lf, who }) {
   const { rows: [i] } = await db.query("SELECT * FROM coil_incoming WHERE incoming_id = $1 AND status = 'open' FOR UPDATE", [incomingId]);
   if (!i) throw new ReservationError('That coil was already received or cancelled.');
+  const po = await poOf(db, i);
+  if (po) throw new ReservationError(`This coil is on ${po.po_number}. Receive it on the purchase order, so its cost and the PO are recorded.`);
   const feet = round1(lf || i.lf);
   if (!String(tag || '').trim()) throw new ReservationError('Enter the coil tag.');
   const { rows: [c] } = await db.query(`
@@ -395,9 +406,11 @@ async function receiveIncoming(db, incomingId, { tag, lf, who }) {
   return c.coil_id;
 }
 
-async function cancelIncoming(db, incomingId, who, reason) {
+async function cancelIncoming(db, incomingId, who, reason, { fromPo = false } = {}) {
   const { rows: [i] } = await db.query("SELECT * FROM coil_incoming WHERE incoming_id = $1 AND status = 'open' FOR UPDATE", [incomingId]);
   if (!i) throw new ReservationError('That coil was already received or cancelled.');
+  const po = fromPo ? null : await poOf(db, i);
+  if (po) throw new ReservationError(`This coil is on ${po.po_number}. Cancel the line on the purchase order instead.`);
   const { rows: res } = await db.query("SELECT * FROM coil_reservations WHERE incoming_id = $1 AND status = 'active' FOR UPDATE", [incomingId]);
   for (const r of res) await release(db, r, null, who, `Coil on the way cancelled${reason ? `: ${reason}` : ''}`);
   await db.query(`UPDATE coil_incoming SET status = 'cancelled', closed_by = $2, closed_at = now(), note = COALESCE(note || ' · ', '') || $3

@@ -49,6 +49,16 @@ const OPEN_AMOUNT = (balanceAt) => `(t.grand_total
   - CASE WHEN o.qbo_deposit_invoice_id IS NOT NULL AND (${balanceAt} IS NOT NULL AND o.deposit_invoiced_at <= ${balanceAt}
       OR o.deposit_paid_at IS NOT NULL) THEN COALESCE(o.deposit_invoice_amount, 0) ELSE 0 END)`;
 
+// Which orders are open against a customer's credit, not yet in their QuickBooks balance:
+// committed and not invoiced, or invoiced since the balance was read (or never read). The one
+// definition, used by the credit check on orders and the executive pages (finding 5).
+const OPEN_WHERE = (balanceAt) => `((o.status IN (${COMMITTED.map((x) => `'${x}'`).join(', ')}) AND o.qbo_invoice_id IS NULL)
+  OR (o.qbo_invoice_id IS NOT NULL AND o.status IN ('ready', 'completed', 'invoiced')
+    AND o.invoice_paid_at IS NULL AND (${balanceAt} IS NULL OR o.qbo_invoiced_at > ${balanceAt})))`;
+// Per customer: SQL giving exposure = QuickBooks balance (never below 0) + open orders. Alias c = customers.
+const EXPOSURE_SQL = `(GREATEST(COALESCE(c.qbo_balance, 0), 0) + COALESCE((SELECT sum(round(${OPEN_AMOUNT('c.qbo_balance_at')}, 2))
+  FROM orders o JOIN v_order_totals t USING (order_id) WHERE o.customer_id = c.customer_id AND ${OPEN_WHERE('c.qbo_balance_at')}), 0))`;
+
 // The customer's credit position. lock: hold the customer row (two orders at once wait their turn).
 async function credit(db, customerId, { orderId = null, lock = false } = {}) {
   const { rows: [c] } = await db.query(`SELECT customer_id, display_name, credit_limit, credit_hold, credit_hold_reason, credit_hold_by,
@@ -60,12 +70,8 @@ async function credit(db, customerId, { orderId = null, lock = false } = {}) {
     SELECT o.order_id, o.order_number, o.status::text AS status, o.qbo_invoice_id IS NOT NULL AS invoiced,
       round(${OPEN_AMOUNT('$3::timestamptz')}, 2) AS amount
     FROM orders o JOIN v_order_totals t USING (order_id)
-    WHERE o.customer_id = $1 AND o.order_id <> COALESCE($2::int, 0)
-      AND ((o.status = ANY ($4::order_status[]) AND o.qbo_invoice_id IS NULL)
-        -- Invoiced since the balance was read (or no balance at all): not in it yet.
-        OR (o.qbo_invoice_id IS NOT NULL AND o.status IN ('ready', 'completed', 'invoiced')
-          AND o.invoice_paid_at IS NULL AND ($3::timestamptz IS NULL OR o.qbo_invoiced_at > $3::timestamptz)))
-    ORDER BY o.order_id`, [customerId, orderId, c.qbo_balance_at, COMMITTED]);
+    WHERE o.customer_id = $1 AND o.order_id <> COALESCE($2::int, 0) AND ${OPEN_WHERE('$3::timestamptz')}
+    ORDER BY o.order_id`, [customerId, orderId, c.qbo_balance_at]);
   const commitments = r2(open.reduce((a, o) => a + Number(o.amount), 0));
   let proposed = 0;
   if (orderId) {
@@ -93,74 +99,40 @@ async function deposit(db, orderId) {
     FROM orders o JOIN v_order_totals t USING (order_id) WHERE o.order_id = $1`, [orderId]);
   if (!o || o.pct === null) return null;
   const required = r2(Number(o.grand_total) * Number(o.pct) / 100);
-  const invoicePaid = o.qbo_deposit_invoice_id
-    ? (o.deposit_paid_at ? Number(o.deposit_invoice_amount || 0)
-      : Math.max(0, Number(o.deposit_invoice_amount || 0) - Number(o.deposit_balance ?? o.deposit_invoice_amount ?? 0)))
-    : 0;
-  const paid = r2(Number(o.deposit_amount || 0) + invoicePaid);
+  const paid = require('./balance').depositsPaid(o).total;
   return { pct: Number(o.pct), required, paid, short: r2(Math.max(0, required - paid)), invoiced: Boolean(o.qbo_deposit_invoice_id), doc: o.deposit_doc_number };
 }
 
 // ---- costs and margin ----------------------------------------------------------------------
-// Each line's estimated cost: coil it takes (with the waste allowance) at what that coil cost,
-// plus freight; else the item's own cost, the stock's average cost, or the flat sheet's cost.
-// Plus the shop's cost per foot of coil on the line's work center.
+// One estimate for the whole app (finding 4): job costing's estimate (src/job-cost.js) — coil
+// at its cost plus freight, labor, machine, overhead, packing and delivery. Three margins, each
+// defined once (see /exec/definitions):
+//   estimated manufacturing margin  (sales − full estimated job cost) ÷ sales  ← the margin check
+//   selling margin                  (line sales − material cost) ÷ line sales  ← shown for pricing
+//   actual gross margin             completed jobs, from job costing's actual cost
+// Lines with no material cost are left out of the margin (never counted as $0) and listed.
 async function estimate(db, orderId) {
   const s = await settings(db);
-  const Reservations = require('./reservations');
-  const needs = new Map((await Reservations.lineNeeds(db, orderId)).map((n) => [n.order_item_id, n]));
-  const { rows: [o] } = await db.query(`SELECT o.discount_amount, t.lines_subtotal FROM orders o JOIN v_order_totals t USING (order_id) WHERE o.order_id = $1`, [orderId]);
+  const { rows: [o] } = await db.query('SELECT 1 FROM orders WHERE order_id = $1', [orderId]);
   if (!o) return null;
-  const share = Number(o.lines_subtotal) > 0 ? 1 - Number(o.discount_amount || 0) / Number(o.lines_subtotal) : 1;
-  const { rows: lines } = await db.query(`
-    SELECT oi.order_item_id, oi.line_no, oi.line_total, oi.billable_qty, oi.pieces, oi.color_id, p.product_id, p.name, p.category::text AS category,
-      p.est_unit_cost, p.profile_id, g.gauge,
-      (SELECT f.cost FROM v_flat_sheet_prices f WHERE f.color_id = oi.color_id AND f.gauge = g.gauge) AS flat_cost,
-      (SELECT avg(ss.avg_cost) FROM supply_stock ss WHERE ss.product_id = p.product_id AND ss.avg_cost IS NOT NULL) AS stock_cost,
-      COALESCE(
-        (SELECT wc.cost_per_lf FROM work_order_lines wl JOIN work_orders w USING (work_order_id) JOIN work_centers wc USING (work_center_id)
-          WHERE wl.order_item_id = oi.order_item_id AND w.status <> 'cancelled' LIMIT 1),
-        (SELECT wc.cost_per_lf FROM work_center_routes r JOIN work_centers wc USING (work_center_id)
-          WHERE r.profile_id = p.profile_id OR (r.profile_id IS NULL AND r.category = p.category::text)
-          ORDER BY (r.profile_id IS NOT NULL) DESC LIMIT 1)) AS shop_per_lf
-    FROM order_items oi JOIN products p USING (product_id) LEFT JOIN gauges g ON g.gauge_id = p.gauge_id
-    WHERE oi.order_id = $1 AND p.category::text NOT IN ('delivery', 'service') ORDER BY oi.line_no`, [orderId]);
-  const coilRate = async (n) => {
-    // Coil of this color and gauge received in the last year: by width, else per inch of width.
-    const { rows: [r] } = await db.query(`
-      SELECT sum(initial_lf * cost_per_lf) FILTER (WHERE abs(width_in - $3) <= 0.0625) / NULLIF(sum(initial_lf) FILTER (WHERE abs(width_in - $3) <= 0.0625), 0) AS same,
-             sum(initial_lf * cost_per_lf / width_in) / NULLIF(sum(initial_lf), 0) AS per_inch
-      FROM coils WHERE color_id = $1 AND gauge_id = $2 AND cost_per_lf IS NOT NULL AND received_on > current_date - 365`,
-    [n.color_id, n.gauge_id, n.width_in]);
-    if (r && r.same !== null) return Number(r.same);
-    if (r && r.per_inch !== null) return Number(r.per_inch) * Number(n.width_in);
-    return null;
-  };
-  const out = [];
-  for (const l of lines) {
-    const n = needs.get(Number(l.order_item_id));
-    const qty = Number(l.billable_qty) || 0;
-    let material = null;
-    let source = null;
-    if (l.category === 'flat_sheet' && l.flat_cost !== null) { material = Number(l.flat_cost) * Number(l.pieces); source = 'Flat sheet cost'; }
-    if (material === null && n && n.tracked) {
-      const rate = await coilRate(n);
-      if (rate !== null) { material = n.need_lf * rate * (1 + s.freightPct / 100); source = `${n.need_lf} LF of coil at ${money(rate)}/LF`; }
-    }
-    if (material === null && l.est_unit_cost !== null) { material = Number(l.est_unit_cost) * qty; source = 'Item cost'; }
-    if (material === null && l.stock_cost !== null) { material = Number(l.stock_cost) * qty; source = 'Average stock cost'; }
-    const shop = n && l.category !== 'flat_sheet' && l.shop_per_lf !== null ? n.need_lf * Number(l.shop_per_lf) : 0;
-    const revenue = Number(l.line_total) * share;
-    out.push({
-      order_item_id: Number(l.order_item_id), line_no: l.line_no, name: l.name, category: l.category, revenue: r2(revenue),
-      material: material === null ? null : r2(material), shop: r2(shop), cost: material === null ? null : r2(material + shop),
-      source, costed: material !== null, shop_missing: Boolean(n && l.category !== 'flat_sheet' && l.shop_per_lf === null),
-    });
-  }
+  const e = await require('./job-cost').estimate(db, orderId);
+  const out = e.lines.map((l) => {
+    const costed = l.material !== null;
+    const cost = costed ? r2(l.material + l.labor + l.machine + l.overhead) : null;
+    return { order_item_id: l.order_item_id, line_no: l.line_no, name: l.name, category: l.category, revenue: r2(l.revenue),
+      material: l.material, shop: r2(l.labor + l.machine + l.overhead), cost, source: l.material_source, costed };
+  });
   const costed = out.filter((l) => l.costed);
-  const revenue = r2(costed.reduce((a, l) => a + l.revenue, 0));
-  const cost = r2(costed.reduce((a, l) => a + l.cost, 0));
+  const lineRev = r2(out.reduce((a, l) => a + l.revenue, 0));
+  const lineCost = out.reduce((a, l) => a + (l.material || 0) + l.shop, 0);
+  // Order-level sales (delivery, setup, less credits) and costs (packing, delivery) belong to the whole order.
+  const orderRev = r2(e.revenue.net - lineRev);
+  const orderCost = r2(e.total - lineCost);
+  const revenue = r2(costed.reduce((a, l) => a + l.revenue, 0) + (costed.length ? orderRev : 0));
+  const cost = r2(costed.reduce((a, l) => a + l.cost, 0) + (costed.length ? orderCost : 0));
   const pct = (rev, c) => (rev > 0 ? Math.round(((rev - c) / rev) * 1000) / 10 : null);
+  const matRev = costed.reduce((a, l) => a + l.revenue, 0);
+  const sellingPct = pct(matRev, costed.reduce((a, l) => a + l.material, 0));
   const { rows: rules } = await db.query('SELECT category, min_margin_pct FROM category_rules WHERE min_margin_pct IS NOT NULL');
   const floors = new Map(rules.map((r) => [r.category, Number(r.min_margin_pct)]));
   const cats = [...new Set(costed.map((l) => l.category))].map((cat) => {
@@ -170,14 +142,14 @@ async function estimate(db, orderId) {
     return { category: cat, revenue: rev, cost: c, margin_pct: pct(rev, c), floor: floors.has(cat) ? floors.get(cat) : null };
   });
   const problems = [];
-  const marginPct = pct(revenue, cost);
-  if (marginPct !== null && s.minMargin !== null && marginPct < s.minMargin) problems.push(`The margin is ${marginPct}%, below the ${s.minMargin}% minimum.`);
+  const marginPct = costed.length ? pct(revenue, cost) : null;
+  if (marginPct !== null && s.minMargin !== null && marginPct < s.minMargin) problems.push(`The estimated margin is ${marginPct}%, below the ${s.minMargin}% minimum.`);
   for (const c of cats) {
     if (c.floor !== null && c.margin_pct !== null && c.margin_pct < c.floor) problems.push(`${c.category.replace('_', ' ')} lines are at ${c.margin_pct}%, below their ${c.floor}% minimum.`);
   }
   return {
-    lines: out, revenue, cost, margin_pct: marginPct, min_margin: s.minMargin, categories: cats, problems,
-    uncosted: out.filter((l) => !l.costed), all_revenue: r2(out.reduce((a, l) => a + l.revenue, 0)),
+    lines: out, revenue, cost, margin_pct: marginPct, selling_margin_pct: sellingPct, min_margin: s.minMargin, categories: cats, problems,
+    uncosted: out.filter((l) => !l.costed), all_revenue: r2(e.revenue.net), missing: e.missing, complete: e.complete,
   };
 }
 
@@ -274,5 +246,5 @@ async function freshen(orderId) {
 }
 
 module.exports = {
-  ControlsError, KIND_LABEL, COMMITTED, settings, credit, deposit, estimate, problems, gate, snapshot, approvedKinds, approveException, freshen,
+  ControlsError, KIND_LABEL, COMMITTED, EXPOSURE_SQL, settings, credit, deposit, estimate, problems, gate, snapshot, approvedKinds, approveException, freshen,
 };

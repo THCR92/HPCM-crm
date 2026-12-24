@@ -64,6 +64,7 @@ router.get('/flat-sheets', async (req, res) => {
           <select name="coil_id"><option value="">Bought as sheets / already counted</option>
           ${coils.map((c) => html`<option value="${c.coil_id}">${c.coil_tag}: ${c.color_label}, ${c.gauge} ga (${num(c.current_lf, 0)} LF left)</option>`)}</select></label>
         <label>Coil feet used<input name="lf_used" type="number" step="0.1" min="0" placeholder="sheets × length"></label>
+        <label class="check"><input type="checkbox" name="use_reserved" value="1"> Cut into coil reserved for other orders</label>
         <label>Where<input name="location" placeholder="optional, e.g. rack 2"></label>
         <div class="span2 actions"><button class="btn primary">Add sheets</button></div>
       </form>
@@ -113,15 +114,21 @@ router.post('/flat-sheets', need('inventory'), async (req, res) => {
         ON CONFLICT (color_id, gauge_id, width_in, length_in)
         DO UPDATE SET location = COALESCE(EXCLUDED.location, flat_sheets.location) RETURNING flat_sheet_id`,
       [colorId, gaugeId, width, len, String(b.location || '').trim() || null]);
+      if (coilId) {
+        // The same coil checks, cost and usage records as any run (finding 17): a production run
+        // for the flat sheets; its trigger takes the footage off the coil.
+        const Production = require('../production');
+        await Production.protect(db, { coilId, lf: lfUsed, useReserved: b.use_reserved === '1' });
+        await db.query(`INSERT INTO production_runs (coil_id, flat_sheet_id, pieces, length_in, lf_used, operator)
+          VALUES ($1, $2, $3, $4, $5, $6)`, [coilId, s.flat_sheet_id, qty, len, lfUsed, userName()]);
+        await require('../reservations').rebalance(db, { coilId }, userName(), 'Coil sheared into flat sheets');
+      }
       await db.query('UPDATE flat_sheets SET qty_on_hand = qty_on_hand + $2, updated_at = now() WHERE flat_sheet_id = $1', [s.flat_sheet_id, qty]);
       await db.query(`INSERT INTO flat_sheet_transactions (flat_sheet_id, reason, qty_delta, coil_id, lf_used, performed_by)
         VALUES ($1, $2, $3, $4, $5, $6)`, [s.flat_sheet_id, coilId ? 'sheared' : 'receive', qty, coilId, lfUsed, userName()]);
-      if (coilId) {
-        await db.query(`INSERT INTO coil_transactions (coil_id, txn_type, lf_delta, performed_by, note)
-          VALUES ($1, 'production', $2, $3, $4)`, [coilId, -lfUsed, userName(), `Sheared ${qty} flat sheets`]);
-      }
     });
   } catch (err) {
+    if (err instanceof require('../production').CoilUseError || err.code === 'P0001') return back(res, err.message);
     return back(res, err.code === '23514' ? 'That coil doesn\'t have that many feet left.' : err.message);
   }
   back(res);
