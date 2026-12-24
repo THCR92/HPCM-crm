@@ -87,7 +87,6 @@ router.get('/schedule', gate(canView), async (req, res) => {
     center: Number(req.query.center) || null, dept: String(req.query.dept || ''), operator: String(req.query.operator || '').trim(),
     q: String(req.query.q || '').trim(), material: String(req.query.material || '').trim(), status: String(req.query.status || ''),
   };
-  await freshenEstimates();
   const { from, days, month } = range(view, day);
   const fromAt = D.at(from);
   const toAt = D.at(D.addDays(from, days));
@@ -582,7 +581,6 @@ async function dashData() {
 }
 
 router.get('/schedule/dashboard', gate(canView), async (req, res) => {
-  await freshenEstimates();
   const d = await dashData();
   const woLink = (w) => html`<a href="/work-orders/${w.work_order_id}">${w.order_number}-W${w.seq}</a>`;
   const box = (title, n, body) => html`<div class="card dash-box"><h2 style="margin-top:0">${title} <span class="muted">(${n})</span></h2>${body}</div>`;
@@ -823,3 +821,4 @@ router.post('/schedule/setup/holidays/delete', gate(canFirm), setupAct(async (db
 module.exports = router;
 module.exports.woSection = woSection;
 module.exports.orderSection = orderSection;
+module.exports.freshenEstimates = freshenEstimates;

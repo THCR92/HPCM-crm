@@ -81,6 +81,9 @@ const currentUser = () => store.getStore() || null;
 // Admins can do everything; everyone else needs the permission ticked.
 const can = (perm, user = currentUser()) => Boolean(user && (user.role === 'admin' || user.permissions.includes(perm)));
 const isAdmin = (user = currentUser()) => Boolean(user && user.role === 'admin');
+// Corrections to finished work (completed, delivered, invoiced orders; production history; proof
+// photos) need an Admin or Manager with the status permission (decision 2), one rule everywhere.
+const canCorrect = (user = currentUser()) => Boolean(user && can('status', user) && ['admin', 'manager'].includes(user.role));
 const userName = (user = currentUser()) => (user ? user.full_name : null);
 
 // ---- sessions ------------------------------------------------------------------
@@ -166,6 +169,6 @@ function forbid(req, res) {
 module.exports = {
   ROLES, PERMISSIONS, ROLE_DEFAULTS, COOKIE,
   hashPassword, checkPassword, passwordProblem,
-  currentUser, can, isAdmin, userName, need, forbid,
+  currentUser, can, canCorrect, isAdmin, userName, need, forbid,
   startSession, endSession, middleware, store,
 };

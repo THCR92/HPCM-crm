@@ -29,8 +29,8 @@ router.get('/shop', need('production', 'drawings'), async (req, res) => {
     SELECT o.order_id, o.order_number, o.status, o.need_by, o.job_name, o.po_number, c.display_name,
            count(oi.order_item_id)::int AS lines,
            count(oi.order_item_id) FILTER (WHERE EXISTS (SELECT 1 FROM order_attachments a
-             WHERE a.order_item_id = oi.order_item_id AND a.is_proof))::int AS done,
-           (SELECT count(*) FROM order_attachments a WHERE a.order_id = o.order_id AND a.is_proof AND a.order_item_id IS NULL)::int AS packed
+             WHERE a.order_item_id = oi.order_item_id AND a.is_proof AND a.retired_at IS NULL))::int AS done,
+           (SELECT count(*) FROM order_attachments a WHERE a.order_id = o.order_id AND a.is_proof AND a.retired_at IS NULL AND a.order_item_id IS NULL)::int AS packed
     FROM orders o JOIN customers c USING (customer_id)
     LEFT JOIN order_items oi ON oi.order_id = o.order_id
       AND EXISTS (SELECT 1 FROM products p WHERE p.product_id = oi.product_id AND ${proof.NEEDS_PHOTO})

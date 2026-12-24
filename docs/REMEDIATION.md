@@ -68,11 +68,60 @@ Behaviour changes people will notice (management decisions recorded in the final
 
 | # | Severity | Finding | Files | Correction | Regression test | Status |
 |---|---|---|---|---|---|---|
-| 24 | High | Run undo deletes history | src/production.js:23-33 | | | Open |
-| 25 | Medium | Correction deletes delivery records | routes/orders.js:613-615 | | | Open |
-| 26 | Low | Proof photo delete unrecorded | routes/orders.js:1813 | | | Open |
-| 27 | Medium | Backfills repeat; pages write on view | work-orders.js, reservations.js, revisions.js, exec, schedule | | | Open |
-| 28 | Medium | Open work orders on finished orders | src/work-orders.js | | | Open |
-| 29 | Low | Shared filter variable on exec page | routes/exec.js:93 | | | Open |
-| M3 | — | Work order lifecycle undecided | src/work-orders.js, src/order-status.js | | | Open |
-| M4 | — | Two meanings of "done" | src/reservations.js, src/work-orders.js | | | Open |
+| 24 | High | Run undo deletes history | src/production.js, routes/inventory.js, migration 107 | `reverseRun`: reason required; original run and its ledger rows archived in `production_run_reversals` (rows can't be edited); original coil transactions kept and marked `reversed_run_id`; a `run_reversal` transaction puts footage back; finished goods and flat sheets get matching negative entries. Runs on completed, invoiced or cancelled orders need an Admin or Manager. Two simultaneous take-backs: one wins. | "finding 24" | Tested |
+| 25 | Medium | Correction deletes delivery records | routes/orders.js, migration 107 | Bundles on a shipment can't be unpacked or deleted by an edit or correction; the database refuses it too (`ON DELETE RESTRICT`). An order with a pickup or delivery record can't be deleted. Corrections need an Admin or Manager (decision 2, `canCorrect`). | "finding 25", QuickBooks test | Tested |
+| 26 | Low | Proof photo delete unrecorded | routes/orders.js, proof.js, shop.js | Proof photos are retired, not deleted: Admin or Manager only, reason required, who and when kept. | photos test | Tested |
+| 27 | Medium | Backfills repeat; pages write on view | src/maintenance.js, server.js, routes/orders.js, routes/schedule.js, exec.js, profit.js, change-orders.js, labels.js | Backfills are named one-time jobs recorded in `maintenance_jobs` (skip once finished, one server at a time). Order, schedule and exception pages no longer write; the order page has "Check QuickBooks now"; schedule estimates and "first seen" exceptions are refreshed by a 10-minute background job. | "finding 27" | Tested |
+| 28 | Medium | Open work orders on finished orders | src/work-orders.js, order-status.js, routes/work-orders.js, routes/orders.js, migration 107 | Every closed work order records how: made and passed QC, made (ticked Done), filled from stock, not needed (waived), superseded, order cancelled, with who and why. New "Filled from stock" (Admin/Manager, reason). Empty open work orders become superseded (kept, off the schedule). Old records are not changed: see the data review. | "finding 28" | Tested |
+| 29 | Low | Shared filter variable on exec page | routes/exec.js | Each request keeps its own filters (AsyncLocalStorage). | "finding 29" | Tested |
+| M3 | — | Work order lifecycle undecided | as 28 | One lifecycle: planned → in progress ↔ on hold → QC → done, or cancelled. Ready needs every work order done or resolved (already enforced by finishChecks), plus Pack & check. | "finding 28" | Tested |
+| M4 | — | Two meanings of "done" | order-status.js, routes/orders.js, dispatch.js | Ready = made, picked, QC passed, packed, length photos. Completed = the customer has all of it: marking Completed on the order page now records a picked-up or delivered shipment with every remaining bundle, and is refused while a shipment is still open. Cancelled = open shipments called off, work orders closed as "order cancelled", coil holds released; history kept. | "finding 28", "decision 14" | Tested |
+
+Decision 14 (concurrency): two people finishing the same shipment at once (one hand-over, one
+invoice) and two people taking back the same run at once (footage back once) are tested.
+The shipment test also passes on the code before 10.8: that path was already safe.
+Reservation changes at the same time were covered by the existing coil reservation test
+("two orders at once"), which still passes.
+
+Behaviour changes people will notice:
+- Ready now also needs Pack & check (it used to be needed only when material left).
+- Marking Completed on the order page records a pickup or delivery; it's refused while a shipment is open.
+- An order that was picked up or delivered can't be deleted.
+- Taking back a run asks why; on finished orders only an Admin or Manager can.
+- Only an Admin or Manager can correct a finished order or take a proof photo off.
+- The order page no longer checks QuickBooks on every view: use "Check QuickBooks now" (the 10-minute check still runs).
+
+Regression check: the seven Phase 10.8 tests were run against the Phase 10.7 code (940e042);
+six fail there as they should. The shipment concurrency test passes there (already safe).
+
+Migration 107 on a copy of the development database (3,670 orders, 961 work orders):
+applied cleanly, run twice (second run: nothing to do), coil transactions, shipment bundles and
+attachments unchanged in count and total, no existing work order given a resolution.
+
+## Historical data review
+
+Admin > Data review (and `node scripts/data-review.js`) lists older records the corrections may
+affect, read-only. On the development copy: 6 carried-over deposits without payment details,
+86 open work orders on finished orders, 324 completed orders without a pickup/delivery record,
+418 finished orders whose profit is missing costs; 0 coil holds on finished orders, 0 coil
+footage mismatches, 0 runs on returned/scrapped coils, 0 suspicious $0 delivery charges,
+0 customer approvals given before a later change. The live database has not been reviewed:
+that needs the page on the live site or the script run against it.
+
+## Decision 11 — financial status separate from fulfillment (assessment only, not changed)
+
+Today one `status` holds both: quote → confirmed (Ordered) → in production → ready → completed
+→ invoiced, plus cancelled. A Completed order becomes Invoiced when its invoice is saved in the
+real QuickBooks company (src/qbo.js, pushInvoice); payment is tracked separately in
+`invoice_balance` / `invoice_paid_at`. About 100 places read `invoiced` (orders, reports, exec,
+job costing, credit exposure, portal, QuickBooks sync, status-box rules).
+
+Proposed plan, if approved:
+1. Add `orders.billing_status` (not_invoiced, invoiced, partly_paid, paid, credited) filled from
+   the QuickBooks invoice and payments already stored; no change to `status`.
+2. Move every report and screen that means "money" to `billing_status`, one module at a time,
+   with tests comparing old and new totals on a data copy.
+3. Stop setting `status = 'invoiced'`; existing invoiced orders become `completed` +
+   `billing_status = invoiced` (or paid), in a reversible migration that keeps the old value.
+4. Remove `invoiced` from the status box last.
+Risk: medium (many readers); no QuickBooks change needed. Not started: waiting on approval.

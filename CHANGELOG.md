@@ -4,7 +4,26 @@ Version numbers follow the work phases (0.10.6 = Phase 10.6). Dates are America/
 "Tested" means automated tests on a fresh database; "on test site" means deployed to
 hpcm-crm-test; "live" means deployed to www.hpcmcrm.net with Tyler's approval.
 
-## 0.10.7 — 2026-12-24 — Financial and business rule corrections (not live)
+## 0.10.8 — 2026-12-24 — History and the manufacturing lifecycle (not live)
+
+Findings 24–29, M3 and M4 of the 2026-12-23 review; details in docs/REMEDIATION.md.
+Migration 107 (adds columns, tables and a stricter foreign key; no existing rows changed).
+120 of 120 tests pass on a fresh database.
+
+- Taking back a production run keeps the original and records a reversal with a reason;
+  finished orders need an Admin or Manager.
+- Shipped bundles, signatures and delivery records survive edits and corrections; orders that
+  were picked up or delivered can't be deleted. Proof photos are retired with a reason, not deleted.
+- Corrections to finished work need an Admin or Manager with the status permission.
+- One-time data fixes run once and are recorded; opening the order, schedule and exception
+  pages no longer changes records ("Check QuickBooks now" button on the order page).
+- Work orders record how they closed; new "Filled from stock"; empty ones are superseded.
+- Ready needs Pack & check; Completed records the hand-over; Cancel calls off open shipments,
+  closes work orders and releases coil.
+- Executive report filters no longer leak between people.
+- Admin > Data review: read-only list of older records that may need a decision.
+
+ — 2026-12-24 — Financial and business rule corrections (not live)
 
 Findings 1–23 of the 2026-12-23 review; details and tests per finding in docs/REMEDIATION.md.
 Migration 106 (adds columns and tables only; existing deposit amounts are copied as one

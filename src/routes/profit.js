@@ -52,7 +52,8 @@ async function orderSection(o) {
   if (!can('costs') || o.status === 'quote' && !o.order_id) return '';
   const db = { query };
   let p;
-  try { p = await JC.refresh(db, o.order_id); } catch (err) { return html`<section class="card no-print" id="profit"><h2>Job cost and profit</h2><p class="alert">Couldn't work it out: ${err.message}</p></section>`; }
+  // Worked out for the page; the saved copy for reports is kept up to date in the background (finding 27).
+  try { p = await JC.profit(db, o.order_id); } catch (err) { return html`<section class="card no-print" id="profit"><h2>Job cost and profit</h2><p class="alert">Couldn't work it out: ${err.message}</p></section>`; }
   const a = p.actual;
   const { rows: costs } = await query('SELECT * FROM order_costs WHERE order_id = $1 ORDER BY cost_id', [o.order_id]);
   const { rows: labor } = await query('SELECT * FROM order_labor WHERE order_id = $1 ORDER BY worked_on, labor_id', [o.order_id]);

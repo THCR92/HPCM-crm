@@ -40,6 +40,17 @@ async function openFor(orderId, db = { query }) {
   const { rows: [co] } = await db.query("SELECT * FROM change_orders WHERE order_id = $1 AND status = 'open'", [orderId]);
   return co || null;
 }
+// The lines with how far the shop is now, for showing an open change order (worked out, not saved).
+async function viewLines(co) {
+  const lines = await linesOf(co.change_order_id);
+  if (co.status !== 'open') return lines;
+  const states = await cutStates({ query }, co.order_id);
+  return lines.map((l) => {
+    const s = l.order_item_id ? states.get(Number(l.order_item_id)) : null;
+    return { ...l, cut_state: s ? s.state : (l.action === 'add' || l.action === 'order' ? null : 'not_started'), cut_pieces: s ? s.pieces : null };
+  });
+}
+
 async function linesOf(coId, db = { query }) {
   return (await db.query('SELECT * FROM change_order_lines WHERE change_order_id = $1 ORDER BY sort, co_line_id', [coId])).rows;
 }
@@ -66,13 +77,15 @@ async function create(db, orderId, { kind = 'change', reason, who, before, propo
 
 // Works out again what the shop has already made of a change's lines, and whether the shop
 // has to sign off (never undone once needed).
-async function refresh(db, co) {
+// write: false works it out for a page without saving (finding 27).
+async function refresh(db, co, { write = true } = {}) {
   if (co.status !== 'open') return co;
   const states = await cutStates(db, co.order_id);
   const lines = await linesOf(co.change_order_id, db);
   for (const l of lines) {
     const s = l.order_item_id ? states.get(Number(l.order_item_id)) : null;
     const state = s ? s.state : (l.action === 'add' || l.action === 'order' ? null : 'not_started');
+    if (!write) { co.cut = co.cut || new Map(); co.cut.set(l.co_line_id, { state, pieces: s ? s.pieces : null }); continue; }
     if (state !== l.cut_state || (s && s.pieces !== l.cut_pieces)) {
       await db.query('UPDATE change_order_lines SET cut_state = $2, cut_pieces = $3 WHERE co_line_id = $1',
         [l.co_line_id, state, s ? s.pieces : null]);
@@ -83,7 +96,7 @@ async function refresh(db, co) {
     const shopWork = lines.some((l) => l.spec || l.field === 'need_by');
     const started = lines.some((l) => l.order_item_id && states.get(Number(l.order_item_id))?.state !== 'not_started' && l.spec);
     if (shopWork && (started || SHOP_BUSY.includes(o.status))) {
-      await db.query('UPDATE change_orders SET needs_production = true WHERE change_order_id = $1', [co.change_order_id]);
+      if (write) await db.query('UPDATE change_orders SET needs_production = true WHERE change_order_id = $1', [co.change_order_id]);
       co.needs_production = true;
     }
   }
@@ -463,7 +476,7 @@ function portalBox(o, co, lines, { canAnswer, prices }) {
 }
 
 module.exports = {
-  modified,
+  modified, viewLines,
   UserError, Preview, DISPOSITIONS, METHODS, CUT, cutStates, openFor, linesOf, heldLines, propose, drawingAdded, retireDrawing,
   acknowledge, customerOk, customerDeclined, close, approve, waitingOn, stage, refresh, staffBox, portalBox, changeTable, load, date,
 };

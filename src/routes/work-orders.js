@@ -12,6 +12,9 @@ const { STATUS_LABEL, WorkOrderError } = WorkOrders;
 const BADGE = {
   planned: 'badge-quote', in_progress: 'badge-in_production', on_hold: 'badge-cancelled', qc: 'badge-confirmed', done: 'badge-completed', cancelled: 'badge-quote',
 };
+// How a work order was closed (decision 7): one meaning for each.
+const RESOLUTION = { qc_passed: 'made and passed QC', made: 'made (every line ticked Done)', from_stock: 'filled from stock', waived: 'not needed (waived)',
+  superseded: 'no longer on the order', order_cancelled: 'order cancelled' };
 const badge = (s) => html`<span class="badge ${BADGE[s]}">${STATUS_LABEL[s]}</span>`;
 const isManager = () => ['admin', 'manager'].includes(currentUser()?.role);
 const CUT = ['panel', 'trim', 'custom_trim', 'downspout', 'flat_sheet'];
@@ -121,6 +124,7 @@ router.get('/work-orders/:id(\\d+)', async (req, res) => {
     body: html`
     <div class="page-head">
       <h1>Work order ${WorkOrders.woNo(w)} ${badge(w.status)}</h1>
+      ${w.resolution ? html`<p class="muted">Closed as <strong>${RESOLUTION[w.resolution]}</strong>${w.resolution_reason ? `: ${w.resolution_reason}` : ''}${w.resolved_by ? ` (${w.resolved_by})` : ''}.</p>` : ''}
       <div class="actions no-print">
         <button class="btn" onclick="window.print()">Print cut list</button>
         <a class="btn" href="${back}/cut-list.csv">Export (CSV)</a>
@@ -168,7 +172,9 @@ router.get('/work-orders/:id(\\d+)', async (req, res) => {
           onsubmit="const w = prompt('Why is it on hold?'); if (!w) return false; this.reason.value = w;"><input type="hidden" name="reason"><button class="btn">Put on hold</button></form>` : ''}
       ${prod && w.status === 'on_hold' ? html`<form method="post" action="${back}/release" class="inline"><button class="btn primary">Lift hold</button></form>` : ''}
       ${isManager() ? html`<form method="post" action="${back}/cancel" class="inline"
-          onsubmit="const w = prompt('Why cancel this work order? (Its lines stay on the order.)'); if (!w) return false; this.reason.value = w;"><input type="hidden" name="reason"><button class="btn">Cancel</button></form>` : ''}
+          onsubmit="const w = prompt('Why is this work not needed? (Its lines stay on the order.)'); if (!w) return false; this.reason.value = w;"><input type="hidden" name="reason"><button class="btn">Not needed (waive)</button></form>` : ''}
+      ${isManager() && ['planned', 'on_hold'].includes(w.status) ? html`<form method="post" action="${back}/from-stock" class="inline"
+          onsubmit="const w = prompt('What stock filled it? (e.g. 12 pieces from rack 3)'); if (!w) return false; this.reason.value = w;"><input type="hidden" name="reason"><button class="btn">Filled from stock</button></form>` : ''}
     </div>` : ''}
 
     <h2>Cut list</h2>
@@ -207,8 +213,8 @@ router.get('/work-orders/:id(\\d+)', async (req, res) => {
         <td><a href="/coils/${r.coil_id}">${r.coil_tag}</a>${r.override_id ? html` <span class="badge badge-cancelled">OK'd mismatch</span>` : ''}</td>
         <td class="num">${num(r.lf_used, 1)} LF${Number(r.scrap_lf) ? html` <span class="muted small">(${num(r.scrap_lf, 1)} scrap)</span>` : ''}</td>
         <td>${r.scrap_label || ''}</td><td>${r.operator || ''}</td><td>${dt(r.run_at)}</td>
-        <td class="num no-print">${prod && open ? html`<form method="post" action="/runs/${r.production_run_id}/undo" class="inline" onsubmit="return confirm('Undo this run? The footage goes back on the coil.')">
-          <input type="hidden" name="back" value="${back}#runs"><button class="btn small">Undo</button></form>` : ''}</td></tr>`)
+        <td class="num no-print">${prod && open ? html`<form method="post" action="/runs/${r.production_run_id}/undo" class="inline" onsubmit="return confirm('Take this run back? The footage goes back on the coil and the run is kept in the history.')">
+          <input type="hidden" name="back" value="${back}#runs"><input name="reason" placeholder="Why" required size="10"><button class="btn small">Take back</button></form>` : ''}</td></tr>`)
       : html`<tr><td colspan="8" class="empty">Nothing run yet.</td></tr>`}</tbody>
     </table>
     ${canLog ? html`<form method="post" action="/orders/${w.order_id}/runs" class="card form-grid run-form no-print" style="margin-top:1rem">
@@ -313,6 +319,10 @@ router.post('/work-orders/:id(\\d+)/qc', need('quality'), act((db, id, b) => Wor
 router.post('/work-orders/:id(\\d+)/cancel', act((db, id, b) => {
   if (!isManager()) throw new WorkOrderError('Only an Admin or Manager can cancel a work order.');
   return WorkOrders.cancel(db, id, userName(), b.reason);
+}));
+router.post('/work-orders/:id(\\d+)/from-stock', act((db, id, b) => {
+  if (!isManager()) throw new WorkOrderError('Only an Admin or Manager can close a work order as filled from stock.');
+  return WorkOrders.fromStock(db, id, userName(), b.reason);
 }));
 router.post('/work-orders/:id(\\d+)/lines/:line(\\d+)/reject', need('production'), act((db, id, b, req) => WorkOrders.reject(db, id, Number(req.params.line),
   { qty: b.qty, reason: b.reason, note: b.note, who: userName() })));

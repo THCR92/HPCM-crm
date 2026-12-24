@@ -672,7 +672,7 @@ async function goals(db, { today = D.today() } = {}) {
 // ---- exception center --------------------------------------------------------------------------
 // Each problem gets a key from what it's about, so the same problem is listed once however
 // often it's looked at. What people did (acknowledged, assigned, resolved) is kept by key.
-async function exceptions(db, { today = D.today() } = {}) {
+async function exceptions(db, { today = D.today(), record = false } = {}) {
   const list = [];
   const add2 = (x) => list.push(x);
   const bd = await bdSettings(db);
@@ -746,7 +746,8 @@ async function exceptions(db, { today = D.today() } = {}) {
   }
   // What people did, and how long each has been showing.
   if (list.length) {
-    await db.query(`INSERT INTO exception_seen (key) SELECT unnest($1::text[]) ON CONFLICT (key) DO UPDATE SET last_seen = now()`, [list.map((x) => x.key)]);
+    // Recorded by the background tick, not by opening the page (finding 27).
+    if (record) await db.query(`INSERT INTO exception_seen (key) SELECT unnest($1::text[]) ON CONFLICT (key) DO UPDATE SET last_seen = now()`, [list.map((x) => x.key)]);
     const { rows: seen } = await db.query('SELECT key, first_seen FROM exception_seen WHERE key = ANY($1)', [list.map((x) => x.key)]);
     const { rows: acts } = await db.query('SELECT * FROM exception_actions WHERE key = ANY($1)', [list.map((x) => x.key)]);
     const sm = new Map(seen.map((s) => [s.key, s.first_seen])); const am = new Map(acts.map((a) => [a.key, a]));
@@ -785,5 +786,6 @@ async function finishFollowUp(db, taskId, { outcome, kind = 'call', who, next = 
 module.exports = {
   PERIODS, SCOPES, METRICS, LISTS, period, scopeSql, sales, profit, snapshot, stock, pctChange, quoteCohort, orderRows, familyMix, groupSum, median, pipeline, lostReasons,
   bdSettings, customerStats, lists, bdSummary, placeOf, markets, marketFor, geo, related, manufacturing, inventory, money, goals, goalPeriod, expectedShare, exceptions,
+  recordExceptions: () => exceptions({ query: require('./db').query }, { record: true }).then((l) => l.length),
   actOnException, addFollowUp, finishFollowUp, yearBack, daysBetween,
 };

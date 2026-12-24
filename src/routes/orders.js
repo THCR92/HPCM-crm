@@ -544,7 +544,7 @@ async function saveOrder(orderId, body, {
       await db.query('DELETE FROM order_items WHERE order_id = $1 AND NOT (order_item_id = ANY($2::bigint[]))',
         [orderId, keepItems]);
     } catch (err) {
-      if (err.code === '23503') throw new UserError('A line you removed already has production logged against it, so it can\'t be deleted.');
+      if (err.code === '23503') throw new UserError('A line you removed already has production logged or bundles shipped, so it can\'t be deleted. Change its quantity instead.');
       throw err;
     }
     await db.query('DELETE FROM order_sections WHERE order_id = $1 AND NOT (section_id = ANY($2::bigint[]))',
@@ -612,14 +612,16 @@ async function saveOrder(orderId, body, {
     }
     // Lines may have changed, so any pack checks have to be done again (not on a
     // correction: that order already went out).
+    // Bundles already on a shipment are delivery history and are never touched (finding 25).
+    const SHIPPED = 'EXISTS (SELECT 1 FROM shipment_bundles sb JOIN order_bundles ob USING (bundle_id) WHERE ob.order_item_id = oi.order_item_id)';
     if (!correcting) {
-      await db.query('UPDATE order_items SET packed_at = NULL, packed_by = NULL WHERE order_id = $1 AND packed_at IS NOT NULL', [orderId]);
+      await db.query(`UPDATE order_items oi SET packed_at = NULL, packed_by = NULL WHERE order_id = $1 AND packed_at IS NOT NULL AND NOT ${SHIPPED}`, [orderId]);
       await db.query(`UPDATE order_bundles b SET packed_at = NULL, packed_by = NULL FROM order_items oi
-        WHERE oi.order_item_id = b.order_item_id AND oi.order_id = $1 AND b.packed_at IS NOT NULL`, [orderId]);
+        WHERE oi.order_item_id = b.order_item_id AND oi.order_id = $1 AND b.packed_at IS NOT NULL AND NOT ${SHIPPED}`, [orderId]);
     }
-    // Bundles that no longer add up to their line's pieces are split again.
+    // Bundles that no longer add up to their line's pieces are split again (not shipped ones).
     await db.query(`DELETE FROM order_bundles b USING order_items oi
-      WHERE oi.order_item_id = b.order_item_id AND oi.order_id = $1
+      WHERE oi.order_item_id = b.order_item_id AND oi.order_id = $1 AND NOT ${SHIPPED}
         AND oi.pieces <> (SELECT sum(pieces) FROM order_bundles x WHERE x.order_item_id = oi.order_item_id)`, [orderId]);
     // A correction is done once it's saved: the order locks again, supplies taken from
     // stock follow the new lines, and the record keeps the new total.
@@ -815,6 +817,8 @@ router.post('/:id(\\d+)/delete', need('admin'), async (req, res) => {
       await db.query('DELETE FROM orders WHERE order_id = $1', [id]);
     });
   } catch (err) {
+    // Delivery and coil history are kept (finding 25): an order that has either can't be deleted.
+    if (err.code === '23503' && /shipment/.test(err.constraint || '')) return fail('Material on this order was already picked up or delivered, so it can\'t be deleted (it would lose the delivery record). Leave it as it is.');
     if (err.code === '23503') return fail('Coil was already run for this order, so it can\'t be deleted (it would lose the coil history). Leave it cancelled.');
     throw err;
   }
@@ -888,7 +892,21 @@ router.post('/:id(\\d+)/status', async (req, res) => {
     }
     if (now.status === status) throw new OrderStatus.StatusError(`It's already ${STATUS_LABEL[status] || status}.`);
     for (const stage of stages) await Controls.gate(db, Number(req.params.id), stage);
-    if (finishing) await OrderStatus.finishChecks(db, Number(req.params.id), userName(), { tickAll: req.body.tick_all === '1', leaving: status === 'completed' });
+    // Ready means made, picked, through QC and packed (decision 8); Completed means it reached the
+    // customer (decision 9): both need Pack & check and the photos.
+    if (finishing) await OrderStatus.finishChecks(db, Number(req.params.id), userName(), { tickAll: req.body.tick_all === '1', leaving: ['ready', 'completed'].includes(status) });
+    if (status === 'completed') {
+      const { rows: open } = await db.query(`SELECT ship_no FROM shipments WHERE order_id = $1 AND status IN ('planned', 'scheduled', 'loaded', 'out', 'arrived')`, [Number(req.params.id)]);
+      if (open.length) throw new OrderStatus.StatusError(`Shipment ${open.map((x) => x.ship_no).join(', ')} is still open. Finish it on the shipment page; the order completes when the last bundle is handed over.`);
+    }
+    if (status === 'cancelled') {
+      // Cancelled: open shipments are called off; one that already handed material over can't be (decision 10).
+      const Dispatch = require('../dispatch');
+      const { rows: ships } = await db.query(`SELECT shipment_id FROM shipments WHERE order_id = $1 AND status IN ('planned', 'scheduled', 'loaded', 'out', 'arrived')`, [Number(req.params.id)]);
+      for (const sh of ships) {
+        try { await Dispatch.cancel(db, sh.shipment_id, userName(), 'Order cancelled'); } catch (err) { throw new OrderStatus.StatusError(`A shipment of this order already handed material over (${err.message}). Talk to the office before cancelling.`); }
+      }
+    }
     await db.query(`
       UPDATE orders SET status = $1::order_status,
              need_by = COALESCE($3::date, need_by),
@@ -909,6 +927,13 @@ router.post('/:id(\\d+)/status', async (req, res) => {
                              WHEN $1::order_status IN ('quote', 'confirmed', 'in_production') THEN NULL
                              ELSE ready_at END
       WHERE order_id = $2 AND status <> 'invoiced'`, [status, req.params.id, needBy, userName(), lostReason]);
+    // Completed on the order page: recorded as handed over, the same as Picked up / Delivered, so
+    // delivered counts and history stay right (decision 9).
+    if (status === 'completed' && !['completed', 'invoiced'].includes(cur.status)) {
+      const { rows: [f] } = await db.query('SELECT fulfillment FROM orders WHERE order_id = $1', [Number(req.params.id)]);
+      const method = ['delivery', 'run_on_site'].includes(f.fulfillment) ? 'delivery' : 'pickup';
+      await require('../dispatch').recordHandoff(db, Number(req.params.id), method, null, 'Marked Completed on the order page', userName());
+    }
     // Boots, screws and other supplies come out of stock when the order is completed.
     await syncOrderSupplies(db, Number(req.params.id), userName());
     // A quote becoming an order: Rev 1, the frozen copy of what was ordered (Tyler 2026-12-22).
@@ -993,7 +1018,7 @@ async function historySection(o) {
   const at = (d) => new Date(d).toLocaleString('en-US', { timeZone: 'America/Denver', dateStyle: 'medium', timeStyle: 'short' });
   const prices = can('prices');
   const coLines = new Map();
-  for (const co of cos) coLines.set(co.change_order_id, await ChangeOrders.linesOf(co.change_order_id));
+  for (const co of cos) coLines.set(co.change_order_id, await ChangeOrders.viewLines(co));
   return html`<details class="no-print history" id="revisions">
     <summary><h2 class="inline-h">Revisions &amp; changes <span class="muted small">(Rev ${o.current_rev})</span></h2></summary>
     <table class="list"><thead><tr><th>Rev</th><th>Made</th><th>Why</th><th>Authorized by</th>${prices ? html`<th class="num">Total</th>` : ''}</tr></thead>
@@ -1065,7 +1090,7 @@ function correctionBox(o, correcting, corrections, openCo = null) {
     `${new Date(c.saved_at).toLocaleDateString('en-US', { timeZone: 'America/Denver', dateStyle: 'medium' })} by ${c.started_by || 'someone'} (${c.reason})`
     + (c.total_before != null && c.total_after != null && can('prices') && Number(c.total_before) !== Number(c.total_after)
       ? `, total ${money(c.total_before)} to ${money(c.total_after)}` : '')).join('; ')}</p>` : '';
-  if (!CORRECTABLE.includes(o.status) || !can('status') || openCo) return history;
+  if (!CORRECTABLE.includes(o.status) || !require('../auth').canCorrect() || openCo) return history;
   if (correcting) {
     return html`<div class="alert no-print"><strong>Being corrected.</strong> Edit the order, fix the lines, and Save. Saving makes a correction
       change order; once an Admin or Manager approves it, the order and ${o.qbo_invoice_id ? 'the QuickBooks invoice' : 'its QuickBooks invoice (once it has one)'} change.
@@ -1085,6 +1110,7 @@ router.post('/:id(\\d+)/correct', need('status'), async (req, res) => {
   const id = Number(req.params.id);
   const reason = String(req.body.reason || '').trim().slice(0, 300);
   const back = `/orders/${id}`;
+  if (!require('../auth').canCorrect()) return res.redirect(`${back}?status_error=${encodeURIComponent('Only an Admin or Manager can correct a finished order.')}`);
   if (!reason) return res.redirect(`${back}?status_error=${encodeURIComponent('Say what was wrong, so the order keeps a record of the correction.')}`);
   const { rowCount } = await query(`UPDATE orders SET correcting = true, updated_by = $2
     WHERE order_id = $1 AND status = ANY($3::order_status[]) AND NOT correcting`, [id, userName(), CORRECTABLE]);
@@ -1378,19 +1404,13 @@ router.post('/:id(\\d+)/email', need('prices'), async (req, res) => {
 router.get('/:id(\\d+)', async (req, res) => {
   const o = await loadOrder(req.params.id);
   if (!o) return res.status(404).send('Order not found');
-  // Paid yet in QuickBooks? (Tyler 2026-12-07)
-  if (o.qbo_invoice_id && !o.invoice_paid_at && o.status !== 'cancelled' && (await qbo.connected())) {
-    await qbo.checkInvoicesPaid(o.order_id).catch(() => {});
-    Object.assign(o, (await query('SELECT invoice_balance, invoice_paid_at FROM orders WHERE order_id = $1', [o.order_id])).rows[0]);
-  }
-  // Orders from before revisions get their Rev 1 the first time they're opened.
-  if (o.status !== 'quote' && !o.current_rev && await Revisions.ensureRevision(o.order_id)) {
-    o.current_rev = (await query('SELECT current_rev FROM orders WHERE order_id = $1', [o.order_id])).rows[0].current_rev;
-  }
-  // A change waiting for approval, and the lines it holds back from the shop.
+  // Opening the page changes nothing (finding 27): QuickBooks paid status comes from the
+  // background check or the "Check QuickBooks now" button; Rev 1, work orders and reservations
+  // for older orders from the one-time maintenance jobs.
+  // A change waiting for approval, and the lines it holds back from the shop (worked out, not saved).
   const openCo = await ChangeOrders.openFor(o.order_id);
-  if (openCo) await tx((db) => ChangeOrders.refresh(db, openCo));
-  const coLines = openCo ? await ChangeOrders.linesOf(openCo.change_order_id) : [];
+  if (openCo) await ChangeOrders.refresh({ query }, openCo, { write: false });
+  const coLines = openCo ? await ChangeOrders.viewLines(openCo) : [];
   o.held = new Set(coLines.filter((l) => l.spec && l.order_item_id).map((l) => Number(l.order_item_id)));
   o.open_co = openCo;
   const heldNos = o.sections.flatMap((s) => s.items).filter((i) => o.held.has(Number(i.order_item_id))).map((i) => i.line_no);
@@ -1439,10 +1459,6 @@ router.get('/:id(\\d+)', async (req, res) => {
   };
   const production = await productionSection(o, req);
   const material = await materialSection(o, req);
-  // Work orders for orders from before they started (Tyler 2026-12-22).
-  if (['confirmed', 'in_production', 'ready'].includes(o.status) && !(await query('SELECT 1 FROM work_orders WHERE order_id = $1 LIMIT 1', [o.order_id])).rows.length) {
-    await tx((db) => WorkOrders.sync(db, o.order_id, 'CRM'));
-  }
   const rentals = await rentalsSection(o, req);
   const docName = o.status === 'quote' ? 'Quote' : 'Order';
 
@@ -1628,8 +1644,8 @@ function photosSection(o, required) {
         <td>${i.line_no}</td>
         <td>${num(i.pieces)}${i.length_display ? html` × <strong>${i.length_display}</strong>` : ''} ${i.product_name}${i.color_name ? html`<div class="muted small">${i.color_name}</div>` : ''}</td>
         <td>${proof.photoCell({ orderId: o.order_id, lineId: i.order_item_id, photos: i.photos, canAdd: add, base: `/orders/${o.order_id}/attachments` })}
-          ${add ? i.photos.map((ph) => html`<form method="post" action="/orders/${o.order_id}/attachments/${ph.attachment_id}/delete" class="inline photo-remove"
-            onsubmit="return confirm('Remove this photo?')"><button class="linkish small">remove</button></form>`) : ''}</td></tr>`)}
+          ${add && require('../auth').canCorrect() ? i.photos.map((ph) => html`<form method="post" action="/orders/${o.order_id}/attachments/${ph.attachment_id}/delete" class="inline photo-remove"
+            onsubmit="return confirm('Take this photo off? It stays in the order history.')"><input name="reason" placeholder="Why" required size="8"><button class="linkish small">take off</button></form>`) : ''}</td></tr>`)}
         ${packed.length || add ? html`<tr><td></td><td><strong>Packed &amp; loaded</strong><div class="muted small">The whole order, ready to go</div></td>
           <td>${proof.photoCell({ orderId: o.order_id, lineId: 'pack', photos: packed, canAdd: add, base: `/orders/${o.order_id}/attachments` })}</td></tr>` : ''}</tbody>
     </table>
@@ -1806,9 +1822,21 @@ router.post('/:id(\\d+)/attachments/:aid(\\d+)/delete', need('drawings', 'produc
     }
     return res.redirect(`/orders/${req.params.id}?note=${encodeURIComponent('The drawing comes off once the change order is approved.')}#change-order`);
   }
+  // Proof photos are evidence: only an Admin or Manager takes one off, with a reason, and it is
+  // kept, marked removed (finding 26).
+  if (cur && cur.is_proof) {
+    if (!require('../auth').canCorrect()) {
+      return res.redirect(`/orders/${req.params.id}?status_error=${encodeURIComponent('Only an Admin or Manager can take a photo off. Take another one instead.')}#photos`);
+    }
+    const why = String(req.body.reason || '').trim().slice(0, 500);
+    if (!why) return res.redirect(`/orders/${req.params.id}?status_error=${encodeURIComponent('Say why the photo is coming off.')}#photos`);
+    await query(`UPDATE order_attachments SET retired_at = now(), retired_by = $3, retire_reason = $4
+      WHERE attachment_id = $1 AND order_id = $2 AND is_proof AND retired_at IS NULL`, [req.params.aid, req.params.id, userName(), why]);
+    return res.redirect(`/orders/${req.params.id}?note=${encodeURIComponent('Photo taken off. It is kept in the order history.')}#photos`);
+  }
   const { rows: [a] } = await query(`DELETE FROM order_attachments a USING orders o
     WHERE a.attachment_id = $1 AND a.order_id = $2 AND o.order_id = a.order_id AND o.status <> 'invoiced'
-      AND (a.is_proof OR $3) RETURNING a.is_proof`,
+      AND NOT a.is_proof AND $3 RETURNING a.is_proof`,
   [req.params.aid, req.params.id, can('drawings')]);
   // A waiting drawing taken back off its change order.
   if (a && cur.pending && cur.change_order_id) {
@@ -1891,13 +1919,16 @@ router.post('/:id(\\d+)/deposits', need('credit'), async (req, res) => {
   back(`Deposit ${amt < 0 ? 'correction' : ''} recorded.`);
 });
 
+router.post('/:id(\\d+)/qbo-check', need('prices'), async (req, res) => {
+  const id = Number(req.params.id);
+  await qbo.checkDeposits(id).catch(() => {});
+  await qbo.checkInvoicesPaid(id).catch(() => {});
+  res.redirect(`/orders/${id}?note=${encodeURIComponent('Checked QuickBooks.')}#prices`);
+});
+
 async function depositLine(o) {
   if (!can('prices') || !(await qbo.connected())) return '';
   const act = can('approve') || can('status');
-  if (o.qbo_deposit_invoice_id && !o.deposit_paid_at && o.status !== 'cancelled') {
-    await qbo.checkDeposits(o.order_id).catch(() => {});
-    Object.assign(o, (await query('SELECT deposit_balance, deposit_paid_at FROM orders WHERE order_id = $1', [o.order_id])).rows[0]);
-  }
   // A percent of the total, or a set dollar amount (Tyler 2026-12-04).
   const dollars = o.qbo_deposit_invoice_id && o.deposit_pct === null;
   const form = (label, pct) => html`<form method="post" action="/orders/${o.order_id}/qbo-deposit" class="inline"
@@ -1908,6 +1939,9 @@ async function depositLine(o) {
         <option value="amount" ${dollars ? 'selected' : ''}>$ amount</option></select>
       <button class="btn small">${label}</button></form>`;
   const err = o.deposit_error ? html`<span class="warn-text"> ${o.deposit_error}</span>` : '';
+  // Paid status is read in the background; this asks QuickBooks now (finding 27: opening the page doesn't).
+  const check = (o.qbo_deposit_invoice_id && !o.deposit_paid_at) || (o.qbo_invoice_id && !o.invoice_paid_at)
+    ? html` <form method="post" action="/orders/${o.order_id}/qbo-check" class="inline"><button class="btn small">Check QuickBooks now</button></form>` : '';
   if (o.qbo_deposit_invoice_id) {
     const paid = o.deposit_paid_at ? html`<strong>Paid</strong> ${date(o.deposit_paid_at)}`
       : Number(o.deposit_balance) < Number(o.deposit_invoice_amount) ? html`<span class="warn-text">Part paid: ${money(o.deposit_balance)} still owed</span>`
@@ -1917,7 +1951,7 @@ async function depositLine(o) {
     return html`<p class="no-print small" id="deposit">Deposit invoice ${o.deposit_doc_number}: ${o.deposit_pct === null ? '' : `${num(o.deposit_pct)}%, `}${money(o.deposit_invoice_amount)}, sent ${date(o.deposit_invoiced_at)}. ${paid}.
       ${o.status === 'cancelled' ? html`<span class="warn-text">Cancelled: void or refund the deposit invoice in QuickBooks.</span>`
     : html`<span class="muted">It comes off the full invoice when the order is Ready.</span>`}
-      ${canChange ? form('Change deposit', o.deposit_pct) : ''}${err}</p>`;
+      ${canChange ? form('Change deposit', o.deposit_pct) : ''}${check}${err}</p>`;
   }
   if (!act || o.qbo_invoice_id || o.status === 'cancelled') return err ? html`<p class="no-print small" id="deposit">${err}</p>` : '';
   return html`<p class="no-print small" id="deposit">Need a deposit before buying materials? ${form('Send deposit invoice', o.deposit_pct || 50)}
@@ -2066,12 +2100,6 @@ const canReserve = () => can('inventory') || can('production');
 
 async function materialSection(o, req) {
   if (!Reservations.ACTIVE.includes(o.status) && !req.query.material_error) return '';
-  // Not looked at yet (ordered before reservations started): do it now.
-  if (Reservations.ACTIVE.includes(o.status) && !(await query('SELECT 1 FROM coil_line_needs WHERE order_id = $1 LIMIT 1', [o.order_id])).rows.length
-      && !(await query('SELECT 1 FROM coil_reservation_events WHERE order_id = $1 LIMIT 1', [o.order_id])).rows.length) {
-    const out = await tx((db) => Reservations.sync(db, o.order_id, 'CRM', 'Reserved when coil reservations started'));
-    o.material_status = out && out.status;
-  }
   const { rows: needs } = await query(`
     SELECT n.*, oi.line_no, p.name AS product_name, col.label AS color_label, g.gauge
     FROM coil_line_needs n JOIN order_items oi USING (order_item_id) JOIN products p USING (product_id)
@@ -2218,8 +2246,8 @@ async function productionSection(o, req) {
         <td class="num">${num(r.lf_used, 1)} LF${r.scrap_lf ? html` <span class="muted small">(${num(r.scrap_lf, 1)} scrap)</span>` : ''}</td>
         <td>${r.operator}</td><td>${date(r.run_at)}</td>
         <td class="num">${canLog ? html`<form method="post" action="/runs/${r.production_run_id}/undo" class="inline"
-            onsubmit="return confirm('Undo this run? The footage goes back on the coil.')">
-            <input type="hidden" name="back" value="${back}"><button class="btn small">Undo</button></form>` : ''}</td></tr>`)
+            onsubmit="return confirm('Take this run back? The footage goes back on the coil and the run is kept in the history.')">
+            <input type="hidden" name="back" value="${back}"><input name="reason" placeholder="Why" required size="10"><button class="btn small">Take back</button></form>` : ''}</td></tr>`)
       : html`<tr><td colspan="7" class="empty">Nothing has been run for this order yet.</td></tr>`}</tbody>
     </table>
     ${o.status === 'quote' ? html`<p class="muted">Confirm the order to start logging production.</p>` : ''}

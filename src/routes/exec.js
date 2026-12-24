@@ -89,15 +89,18 @@ function table(id, cols, all, { empty = 'Nothing here.', max = 150 } = {}) {
     ${all.length > max ? html`<p class="small muted">Showing the first ${max} of ${all.length}. The spreadsheet has them all.</p>` : ''}
     <a class="small no-print" href="?${new URLSearchParams({ ...currentQuery(), csv: id }).toString()}">Download spreadsheet</a></div>`;
 }
-let reqQuery = {};
-const currentQuery = () => Object.fromEntries(Object.entries(reqQuery).filter(([k]) => !['csv', 'notice', 'error'].includes(k)));
+// Each request's own filters (finding 29): kept per request, never in a shared variable, so two
+// people loading pages at once can't get each other's download links.
+const { AsyncLocalStorage } = require('async_hooks');
+const queryStore = new AsyncLocalStorage();
+router.use((req, res, next) => queryStore.run(req.query || {}, next));
+const currentQuery = () => Object.fromEntries(Object.entries(queryStore.getStore() || {}).filter(([k]) => !['csv', 'notice', 'error'].includes(k)));
 function csvOut(res, name, cols, rows) {
   const cell = (v) => { const s = v === null || v === undefined ? '' : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
   res.type('text/csv').attachment(`${name}.csv`).send([cols.map((c) => cell(c.label)).join(','), ...rows.map((r) => cols.map((c) => cell(c.get(r))).join(','))].join('\n'));
 }
 // Builds a page from tables; answers ?csv= with the table asked for.
 async function page(req, res, { title, active, filters, body, tables = {} }) {
-  reqQuery = req.query;
   if (req.query.csv && tables[req.query.csv]) { const t = tables[req.query.csv]; return csvOut(res, req.query.csv, t.cols, t.rows); }
   res.send(layout({ title, active: '/exec', body: html`${tabs(active)}<h1>${title}</h1>
     ${req.query.notice ? html`<p class="notice">${req.query.notice}</p>` : ''}${req.query.error ? html`<p class="alert">${req.query.error}</p>` : ''}

@@ -1,6 +1,6 @@
 {
   "name": "hpcm-crm",
-  "version": "0.10.7",
+  "version": "0.10.8",
   "private": true,
   "description": "High Plains Custom Metal CRM: customers, cut-sheet orders, inventory and QuickBooks invoicing",
   "main": "src/server.js",

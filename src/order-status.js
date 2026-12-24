@@ -72,7 +72,8 @@ async function finishChecks(db, orderId, who = 'CRM', { tickAll = false, leaving
   }
   for (const w of wos) {
     await db.query(`UPDATE work_orders SET status = 'done', actual_finish = COALESCE(actual_finish, now()), qc_by = $2, qc_at = now(),
-      qc_note = 'Every line ticked Done (no QC step)' WHERE work_order_id = $1 AND status = 'planned'`, [w.work_order_id, who]);
+      qc_note = 'Every line ticked Done (no QC step)', resolution = 'made', resolution_reason = 'Every line ticked Done', resolved_by = $2, resolved_at = now()
+      WHERE work_order_id = $1 AND status = 'planned'`, [w.work_order_id, who]);
     await require('./schedule').clearFuture(db, w.work_order_id, who, 'Every line ticked Done');
     await WorkOrders.event(db, w.work_order_id, 'done', 'Every line ticked Done', who);
   }

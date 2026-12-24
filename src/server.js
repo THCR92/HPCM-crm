@@ -88,12 +88,17 @@ if (require.main === module) {
   setInterval(() => once('exec-weekly', () => require('./routes/exec').weeklyTick()).catch((err) => console.error('weekly summary', err.message)), 30 * 60 * 1000).unref();
   // Quotes a migration marked to get today's screw rules (Board & Batten, 2026-11-24).
   setTimeout(() => once('refigure', () => require('./refigure').refigureMarked()).catch((err) => console.error('Refigure:', err.message)), 5000).unref();
-  // Orders from before revisions (Tyler 2026-12-22) get their Rev 1, recorded from how they are now.
-  setTimeout(() => once('backfill-revisions', () => require('./revisions').backfillAll()).catch((err) => console.error('Revisions:', err.message)), 8000).unref();
-  // Coil reservations for orders already in production (Tyler 2026-12-22).
-  setTimeout(() => once('backfill-reservations', () => require('./reservations').backfillAll()).catch((err) => console.error('Reservations:', err.message)), 12000).unref();
-  // Work orders for orders already in production (Tyler 2026-12-22).
-  setTimeout(() => once('backfill-work-orders', () => require('./work-orders').backfillAll()).catch((err) => console.error('Work orders:', err.message)), 16000).unref();
+  // One-time data jobs (Rev 1, reservations, work orders and bundles for older orders): each
+  // runs until it finishes once and is recorded (src/maintenance.js, finding 27).
+  setTimeout(() => require('./maintenance').runAll(), 8000).unref();
+  // Work that used to happen when someone opened a page (finding 27): time estimates for the
+  // schedule and when each exception was first seen.
+  const viewTick = () => {
+    once('schedule-estimates', () => require('./routes/schedule').freshenEstimates()).catch((err) => console.error('schedule estimates', err.message));
+    once('exceptions-seen', () => require('./exec').recordExceptions()).catch((err) => console.error('exceptions seen', err.message));
+  };
+  setTimeout(viewTick, 30 * 1000).unref();
+  setInterval(viewTick, 10 * 60 * 1000).unref();
 }
 
 module.exports = app;

@@ -55,7 +55,9 @@ async function sync(db, orderId, who = 'CRM') {
   const { rows: wos } = await db.query('SELECT * FROM work_orders WHERE order_id = $1 ORDER BY seq FOR UPDATE', [orderId]);
   if (['cancelled', 'quote'].includes(o.status)) {
     for (const w of wos.filter((x) => OPEN.includes(x.status))) {
-      await db.query("UPDATE work_orders SET status = 'cancelled' WHERE work_order_id = $1", [w.work_order_id]);
+      await db.query(`UPDATE work_orders SET status = 'cancelled', resolution = $2, resolution_reason = $3, resolved_by = $4, resolved_at = now()
+        WHERE work_order_id = $1`, [w.work_order_id, o.status === 'cancelled' ? 'order_cancelled' : 'superseded',
+        o.status === 'cancelled' ? 'Order cancelled' : 'Order sent back to a quote', who]);
       await require('./schedule').onStop(db, w.work_order_id);
       await require('./schedule').clearFuture(db, w.work_order_id, who, o.status === 'cancelled' ? 'Order cancelled' : 'Order sent back to a quote');
       await event(db, w.work_order_id, 'cancelled', o.status === 'cancelled' ? 'Order cancelled' : 'Order sent back to a quote', who);
@@ -63,6 +65,8 @@ async function sync(db, orderId, who = 'CRM') {
     return;
   }
   if (!ACTIVE_ORDER.includes(o.status)) return;
+  // Bundles for Pack & check are made with the order's work, not when a page opens (finding 27).
+  await require('./routes/labels').ensureBundles(orderId, db);
   await db.query("UPDATE work_orders SET est_at = NULL WHERE order_id = $1 AND status IN ('planned', 'in_progress', 'on_hold')", [orderId]);   // completed / invoiced: leave them as they are
   const centerOf = await routes(db);
   const { rows: items } = await db.query(`
@@ -103,12 +107,15 @@ async function sync(db, orderId, who = 'CRM') {
         order_rev = COALESCE($2, order_rev) WHERE work_order_id = $1`, [w.work_order_id, o.current_rev]);
       await event(db, w.work_order_id, 'reopened', `More to make after Rev ${o.current_rev}`, who);
     }
-    // Nothing left on a work order nobody started: it goes.
+    // Nothing left on an open work order nobody ran material on: it leaves the schedule as
+    // superseded, kept as history (finding 28, decision 12).
     const { rows: [k] } = await db.query('SELECT count(*)::int AS n FROM work_order_lines WHERE work_order_id = $1', [w.work_order_id]);
-    if (!k.n && w.status === 'planned') {
+    if (!k.n && OPEN.includes(w.status)) {
       const { rows: [runs] } = await db.query('SELECT count(*)::int AS n FROM production_runs WHERE work_order_id = $1', [w.work_order_id]);
       if (!runs.n) {
-        await db.query("UPDATE work_orders SET status = 'cancelled' WHERE work_order_id = $1", [w.work_order_id]);
+        await db.query(`UPDATE work_orders SET status = 'cancelled', resolution = 'superseded', resolution_reason = 'No lines left on it', resolved_by = $2, resolved_at = now()
+          WHERE work_order_id = $1`, [w.work_order_id, who]);
+        await require('./schedule').onStop(db, w.work_order_id);
         await require('./schedule').clearFuture(db, w.work_order_id, who, 'No lines left on it');
         await event(db, w.work_order_id, 'cancelled', 'No lines left on it', who);
       }
@@ -204,7 +211,7 @@ async function qc(db, id, who, pass, note) {
   if (w.status !== 'qc') throw new WorkOrderError("It isn't waiting for QC.");
   if (!pass && !String(note || '').trim()) throw new WorkOrderError('Say what failed QC.');
   if (pass) {
-    await db.query("UPDATE work_orders SET status = 'done', qc_by = $2, qc_at = now(), qc_note = $3 WHERE work_order_id = $1",
+    await db.query("UPDATE work_orders SET status = 'done', qc_by = $2, qc_at = now(), qc_note = $3, resolution = 'qc_passed', resolved_by = $2, resolved_at = now() WHERE work_order_id = $1",
       [id, who, String(note || '').trim() || null]);
     await event(db, id, 'qc_pass', String(note || '').trim() || null, who);
   } else {
@@ -218,10 +225,26 @@ async function cancel(db, id, who, reason) {
   if (!String(reason || '').trim()) throw new WorkOrderError('Say why it is cancelled.');
   const w = await load(db, id, true);
   if (!OPEN.includes(w.status)) throw new WorkOrderError("It's already closed.");
-  await db.query("UPDATE work_orders SET status = 'cancelled' WHERE work_order_id = $1", [id]);
+  await db.query(`UPDATE work_orders SET status = 'cancelled', resolution = 'waived', resolution_reason = $2, resolved_by = $3, resolved_at = now()
+    WHERE work_order_id = $1`, [id, reason.trim(), who]);
   await require('./schedule').onStop(db, id);
   await require('./schedule').clearFuture(db, id, who, 'Cancelled');
   await event(db, id, 'cancelled', reason.trim(), who);
+}
+
+// Filled from stock already on the shelf (decision 7): nothing is made; the work order is closed
+// as done that way, with who and why. Not for work already started (finish it instead).
+async function fromStock(db, id, who, reason) {
+  if (!String(reason || '').trim()) throw new WorkOrderError('Say what stock it came from.');
+  const w = await load(db, id, true);
+  if (!['planned', 'on_hold'].includes(w.status)) throw new WorkOrderError('Only a work order that has not started can be filled from stock.');
+  const { rows: [r] } = await db.query('SELECT count(*)::int AS n FROM production_runs WHERE work_order_id = $1', [id]);
+  if (r.n) throw new WorkOrderError('Material was already run on this work order. Finish it instead.');
+  await db.query(`UPDATE work_orders SET status = 'done', actual_finish = now(), resolution = 'from_stock', resolution_reason = $2, resolved_by = $3, resolved_at = now()
+    WHERE work_order_id = $1`, [id, reason.trim(), who]);
+  await require('./schedule').onStop(db, id);
+  await require('./schedule').clearFuture(db, id, who, 'Filled from stock');
+  await event(db, id, 'from_stock', reason.trim(), who);
 }
 
 // Move a line to another work center: that center's open work order on the order (made if needed).
@@ -336,7 +359,18 @@ async function backfillAll() {
   return rows.length;
 }
 
+// Open orders without bundles (made when a page opened, before finding 27).
+async function backfillBundles() {
+  const { tx, query } = require('./db');
+  const { rows } = await query(`SELECT order_id FROM orders o WHERE status IN ('confirmed', 'in_production', 'ready') ORDER BY order_id`);
+  for (const r of rows) {
+    try { await tx((db) => require('./routes/labels').ensureBundles(r.order_id, db)); } catch (err) { console.error('Bundles:', r.order_id, err.message); }
+  }
+  return rows.length;
+}
+
 module.exports = {
+  backfillBundles, fromStock,
   OPEN, STARTED, STATUS_LABEL, validOverride, WorkOrderError, woNo, sync, lines, missingSpecs, load, start, hold, release, finish, qc, cancel,
   moveLine, reject, pick, mismatch, override, forLine, backfillAll, event, routes,
 };

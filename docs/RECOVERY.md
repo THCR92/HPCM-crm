@@ -66,6 +66,12 @@ restore into a new database first, check it, then switch.
   catch-ups each run on one server at a time; a second server skips that round.
 - To stop all sending in an emergency: remove `quickbooks` and `email` from `HPCM_OUTBOUND`
   on Render and redeploy. Held emails are logged as not sent with the reason.
+- One-time data fixes (`src/maintenance.js`) are recorded in `maintenance_jobs`; a finished
+  one never runs again. If one failed (its `error` column says why), fix the cause and restart:
+  it runs again. To force a re-run, delete its row (only after reading what the job does).
+- Schedule estimates and "first seen" exceptions are refreshed every 10 minutes in the
+  background, not when a page is opened. After a restore they catch up within 10 minutes.
+- After restoring, open Admin > Data review (read-only) to see records that may need a decision.
 
 ## 7. Checks after any restore
 

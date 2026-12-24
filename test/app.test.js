@@ -395,7 +395,7 @@ test('coils by linear foot: receive, run against an order line, mismatch check, 
 
   // Undo puts it back.
   const run = await ids('SELECT production_run_id FROM production_runs WHERE order_item_id = $1', [item]);
-  await form(`/runs/${run.production_run_id}/undo`, { back: `/orders/${oid}` });
+  await form(`/runs/${run.production_run_id}/undo`, { back: `/orders/${oid}`, reason: 'Logged twice' });
   c = await ids('SELECT current_lf FROM coils WHERE coil_id = $1', [coil.coil_id]);
   assert.strictEqual(c.current_lf, 1500);
 
@@ -1226,8 +1226,12 @@ test('barcodes: labels print, scans open the right page, pack and check catches 
     const { rows: [o] } = await query('SELECT order_number FROM orders WHERE order_id = $1', [id]);
     return { id, number: o.order_number, lines: rows.map((r) => r.order_item_id) };
   };
+  const quote = await make();
   const a = await make();
   const b = await make();
+  // Ordered: bundles are made with the work orders (finding 27: not when a page opens).
+  await form(`/orders/${a.id}/status`, { status: 'confirmed' });
+  await form(`/orders/${b.id}/status`, { status: 'confirmed' });
 
   const labels = await (await fetch(`${base}/labels/order/${a.id}`)).text();
   assert.match(labels, /<svg/);
@@ -1241,7 +1245,7 @@ test('barcodes: labels print, scans open the right page, pack and check catches 
   assert.strictEqual((await fetch(`${base}/scan?code=nope-123`)).status, 404);
 
   const pack = (code, extra = {}) => form(`/orders/${a.id}/pack`, { code, ...extra }).then((r) => decodeURIComponent(r.headers.get('location')));
-  assert.match(await pack(`L${a.lines[0]}`), /isn't open for packing/); // still a quote
+  assert.match(await form(`/orders/${quote.id}/pack`, { code: `L${quote.lines[0]}` }).then((r) => decodeURIComponent(r.headers.get('location'))), /isn't open for packing/); // still a quote
   await form(`/orders/${a.id}/status`, { status: 'confirmed' });
   assert.match(await pack(`L${b.lines[0]}`), new RegExp(`WRONG ORDER.*${b.number}`));
   assert.match(await pack(`https://www.hpcmcrm.net/s/L${a.lines[0]}`), /ok=Line 1.*1 to go/);
@@ -1446,7 +1450,8 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     await qbo.idle();
     const { rows: [conn] } = await query('SELECT company_name, access_token FROM qbo_connection');
     assert.strictEqual(conn.company_name, 'Sandbox Co');
-    assert.ok(!conn.access_token.includes('a1'), 'tokens are stored encrypted');
+    // (Was "doesn't include 'a1'", which failed now and then when the random ciphertext did.)
+    assert.ok(conn.access_token !== 'a1' && conn.access_token.length > 20, 'tokens are stored encrypted');
 
     // QuickBooks -> CRM: the QuickBooks customer and its address came in; its job didn't.
     const { rows: [pulled] } = await query(`SELECT c.customer_id, c.phone, a.city FROM customers c
@@ -1568,14 +1573,14 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     assert.strictEqual((await query('SELECT qbo_invoice_id FROM orders WHERE order_id = $1', [id])).rows[0].qbo_invoice_id, null);
     assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /goes to QuickBooks when this order is Ready/);
     await addPhotos(id);
+    // Ready means packed too (decision 8): every bundle checked first.
+    assert.match(await form(`/orders/${id}/status`, { status: 'ready', tick_all: '1' }), /checked in Pack/);
+    await packAll(id);
     await form(`/orders/${id}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     const { rows: [early] } = await query('SELECT status, qbo_invoice_id FROM orders WHERE order_id = $1', [id]);
     assert.ok(early.qbo_invoice_id, 'invoiced when ready');
     assert.strictEqual(early.status, 'ready', 'a ready order stays in the shop steps');
-    // Completed means it left the shop: every bundle checked first (finding 19).
-    assert.match(await form(`/orders/${id}/status`, { status: 'completed', tick_all: '1' }), /checked in Pack/);
-    await packAll(id);
     await form(`/orders/${id}/status`, { status: 'completed', tick_all: '1' });
     await qbo.idle();
     const { rows: [o] } = await query(`SELECT o.status, o.qbo_invoice_id, o.qbo_doc_number, o.order_number, o.qbo_sync_status, t.tax_amount
@@ -1630,6 +1635,8 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     await qbo.checkInvoicesPaid();
     assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /\$120\.00 still owed/);
     qb.invoices.get(o.qbo_invoice_id).Balance = 0;
+    // Opening the page doesn't ask QuickBooks (finding 27); the background check or the button does.
+    await form(`/orders/${id}/qbo-check`, {});
     const paidPage = await (await fetch(`${base}/orders/${id}`)).text();
     assert.match(paidPage, /badge-paid">Paid/);
     assert.match(paidPage, /<strong>Paid<\/strong>/);
@@ -1702,7 +1709,8 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     await query("UPDATE orders SET status = 'invoiced' WHERE order_id = $1", [id]);
     assert.match(await form(`/orders/${id}/delete`, { confirm: 'DELETE' }), new RegExp(`void invoice ${renum2.order_number} in QuickBooks first`));
     Object.assign(qb.invoices.get(renum2.qbo_invoice_id), { TotalAmt: 0, PrivateNote: 'Voided' });
-    assert.strictEqual(await form(`/orders/${id}/delete`, { confirm: 'DELETE' }), '/orders');
+    // It was picked up, so the delivery record keeps it (finding 25).
+    assert.match(decodeURIComponent(await form(`/orders/${id}/delete`, { confirm: 'DELETE' })), /already picked up or delivered/);
 
     // Deposit invoice before buying materials (Tyler 2026-11-24): its own invoice for half the
     // total with tax, on a Customer Deposit item in a Customer Deposits liability account.
@@ -1740,10 +1748,12 @@ test('QuickBooks: connect, customers both ways, webhook, completed order becomes
     await qbo.idle();
     // Paid in QuickBooks: the order page says so.
     Object.assign(qb.invoices.get(d1.qbo_deposit_invoice_id), { TotalAmt: half, Balance: 0 });
+    await form(`/orders/${dep}/qbo-check`, {});
     assert.match(await (await fetch(`${base}/orders/${dep}`)).text(), /Deposit invoice .*-D.*<strong>Paid<\/strong>/s);
     // At Ready the full invoice takes the deposit off.
     await form(`/orders/${dep}/status`, { status: 'confirmed' });
     await addPhotos(dep);
+    await packAll(dep);
     await form(`/orders/${dep}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     const full = qb.invoices.get((await query('SELECT qbo_invoice_id FROM orders WHERE order_id = $1', [dep])).rows[0].qbo_invoice_id);
@@ -1867,6 +1877,7 @@ test('QuickBooks invoice queue: saved jobs, one worker per order, lost answers, 
 
     // Marking Ready saves the invoice job with the status change; the job sends it once.
     const a = await newOrder();
+    await packAll(a);
     await form(`/orders/${a}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     let [ja] = await jobs(a);
@@ -1884,6 +1895,7 @@ test('QuickBooks invoice queue: saved jobs, one worker per order, lost answers, 
     const b = await newOrder();
     qb.loseNext = true;
     qb.hideLookup = true;
+    await packAll(b);
     await form(`/orders/${b}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     let [jb] = await jobs(b);
@@ -1902,6 +1914,7 @@ test('QuickBooks invoice queue: saved jobs, one worker per order, lost answers, 
     // QuickBooks down: tried again later, with the order still waiting.
     const c = await newOrder();
     qb.down = 1;
+    await packAll(c);
     await form(`/orders/${c}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     assert.strictEqual((await jobs(c))[0].status, 'pending');
@@ -1940,6 +1953,7 @@ test('QuickBooks invoice queue: saved jobs, one worker per order, lost answers, 
     const f = await newOrder();
     qb.badGrant = true;
     await query("UPDATE qbo_connection SET access_expires_at = now() - interval '1 hour'");
+    await packAll(f);
     await form(`/orders/${f}/status`, { status: 'ready', tick_all: '1' });
     await qbo.idle();
     let [jf] = await jobs(f);
@@ -2358,6 +2372,7 @@ test('customer portal: invite, set password, see only their quotes, approve; sta
   sent.length = 0;
   await query("UPDATE orders SET status = 'in_production', need_by = '2099-01-15' WHERE order_id = $1", [id]);
   await addPhotos(id);
+  await packAll(id);
   await form(`/orders/${id}/status`, { status: 'ready', tick_all: '1' });
   await new Promise((r) => setTimeout(r, 200));
   assert.ok(sent.some((m) => [].concat(m.to).includes(email) && /ready for pickup/.test(m.subject)));
@@ -2538,6 +2553,7 @@ test('length check photos: every line needs one before Ready; the customer sees 
   assert.ok(out.ok, out.error);
   assert.match(await status('ready'), /Still needed: line 2 /);
   assert.strictEqual((await photo(lines[1], await signIn('sales'))).status, 200, 'sales has drawings');
+  await packAll(id);
   assert.strictEqual(await status('ready'), `/orders/${id}`);
   assert.strictEqual((await query('SELECT status FROM orders WHERE order_id = $1', [id])).rows[0].status, 'ready');
   assert.match(await (await fetch(`${base}/orders/${id}`)).text(), /Length check photos[\s\S]*Every line has one/);
@@ -2569,10 +2585,16 @@ test('length check photos: every line needs one before Ready; the customer sees 
   assert.match(page, /Ready for pickup\.<\/strong> At our shop[\s\S]*Monday to Friday, 8 am to 4 pm/);
   assert.strictEqual((await fetch(`${base}/portal/orders/${id}/files/${out.attachment_id}`, { headers: { cookie } })).status, 200);
 
-  // Production can take a bad photo off.
-  const r = await fetch(`${base}/orders/${id}/attachments/${out.attachment_id}/delete`, { method: 'POST', redirect: 'manual', headers: { cookie: prod } });
-  assert.match(r.headers.get('location'), /#photos$/);
-  assert.strictEqual((await query('SELECT count(*)::int AS n FROM order_attachments WHERE attachment_id = $1', [out.attachment_id])).rows[0].n, 0);
+  // Finding 26: production can't take a photo off; an Admin or Manager can, with a reason, and
+  // it's kept, marked removed.
+  let r = await fetch(`${base}/orders/${id}/attachments/${out.attachment_id}/delete`, { method: 'POST', redirect: 'manual', headers: { cookie: prod } });
+  assert.match(decodeURIComponent(r.headers.get('location')), /Only an Admin or Manager/);
+  r = await fetch(`${base}/orders/${id}/attachments/${out.attachment_id}/delete`, { method: 'POST', redirect: 'manual', body: new URLSearchParams({}) });
+  assert.match(decodeURIComponent(r.headers.get('location')), /Say why/);
+  r = await fetch(`${base}/orders/${id}/attachments/${out.attachment_id}/delete`, { method: 'POST', redirect: 'manual', body: new URLSearchParams({ reason: 'Blurry' }) });
+  const kept = (await query('SELECT retired_at, retired_by, retire_reason FROM order_attachments WHERE attachment_id = $1', [out.attachment_id])).rows[0];
+  assert.ok(kept.retired_at);
+  assert.strictEqual(kept.retire_reason, 'Blurry');
 });
 
 test('customer portal: adding a login turns the portal on; a dead link says why', async () => {
@@ -3618,10 +3640,13 @@ test('change orders: Rev 1 when ordered; changes wait for the shop, the customer
   // Runs logged now are marked with the revision they were cut from.
   assert.strictEqual((await query('SELECT current_rev FROM orders WHERE order_id = $1', [id])).rows[0].current_rev, 4);
 
-  // An order from before revisions gets Rev 1 (marked as recorded later) when it's opened.
+  // An order from before revisions gets Rev 1 (marked as recorded later) from the one-time job,
+  // not by opening the page (finding 27).
   const old = (await (await post('/orders', body([{ product_id: pbr, pieces: 1, length_in: 100, unit_price: 5 }]))).json()).order_id;
   await query("UPDATE orders SET status = 'in_production', ordered_on = current_date WHERE order_id = $1", [old]);
   await fetch(`${base}/orders/${old}`);
+  assert.strictEqual((await query('SELECT count(*)::int AS n FROM order_revisions WHERE order_id = $1', [old])).rows[0].n, 0, 'opening the page writes nothing');
+  await require('../src/revisions').backfillAll();
   const { rows: [bf] } = await query('SELECT rev_no, kind FROM order_revisions WHERE order_id = $1', [old]);
   assert.deepStrictEqual([bf.rev_no, bf.kind], [1, 'backfill']);
   // In production, any spec change needs the shop's sign-off even if the line isn't started.
@@ -3702,7 +3727,7 @@ test('coil reservations: orders at once, coil on the way, partial runs, undo, ch
 
   // Undo the run: footage and reservation both come back.
   const { production_run_id: run } = await one('SELECT production_run_id FROM production_runs WHERE order_item_id = $1', [item]);
-  res = await form(`/runs/${run}/undo`, { back: `/orders/${full}` });
+  res = await form(`/runs/${run}/undo`, { back: `/orders/${full}`, reason: 'Wrong coil' });
   assert.strictEqual(n((await one('SELECT current_lf FROM coils WHERE coil_id = $1', [coilA])).current_lf), 300);
   assert.strictEqual(await avail(coilA), availBefore);
   assert.strictEqual(n((await line(full)).reserved_lf), 255);
@@ -4072,6 +4097,7 @@ test('one set of rules: Done ticks, work orders, pack and hand-off check credit,
     await addPhotos(b);
     assert.match(await form(`/orders/${b}/status`, { status: 'ready' }), /W1 hasn't been made yet: tick line 1 Done/);
     assert.strictEqual(await st(b), 'confirmed');
+    await packAll(b);
     assert.match(await form(`/orders/${b}/status`, { status: 'ready', tick_all: '1' }), /^\/orders\/\d+$/);
     assert.deepStrictEqual([await st(b), (await wo(b)).status], ['ready', 'done']);
     assert.deepStrictEqual(invoiced.filter((x) => x[0] === b), [[b, 'Marked Ready']]);
@@ -4441,10 +4467,14 @@ test('production schedule: estimates, hours, holidays, DST, shared machines, con
   // Two people scheduling different jobs on the one machine at the same moment: no overlap.
   const o3 = await order(10);
   const w3 = await woOf(o3, A);
-  await Promise.all([
+  // Whichever is saved second waits for the first; the "at 7:00" one is refused if the other got
+  // there first (this test used to expect both to succeed, which failed now and then).
+  const both = await Promise.allSettled([
     run((db) => S.schedule(db, w2, { date: '2027-03-22', time: '07:00', mode: 'at', who: 'X', now })),
     run((db) => S.schedule(db, w3, { date: '2027-03-22', who: 'Y', now })),
   ]);
+  assert.strictEqual(both[1].status, 'fulfilled');
+  if (both[0].status === 'rejected') assert.match(both[0].reason.message, /is on the machine then/);
   const { rows: overlap } = await query(`SELECT count(*)::int AS n FROM schedule_blocks a JOIN schedule_blocks b ON a.block_id < b.block_id
     AND a.work_center_id IN ($1, $2) AND b.work_center_id IN ($1, $2) AND a.starts_at < b.ends_at AND b.starts_at < a.ends_at`, [A, B]);
   assert.strictEqual(overlap[0].n, 0);
@@ -4840,6 +4870,7 @@ test('dispatch: partial shipments, two orders on one truck, wrong bundles, relea
     assert.match(await form(`/orders/${out.order_id}/status`, { status: 'confirmed' }), /^\/orders\/\d+$/);
     if (ready) {
       await addPhotos(out.order_id);
+      await packAll(out.order_id);
       assert.match(await form(`/orders/${out.order_id}/status`, { status: 'ready', tick_all: '1' }), /^\/orders\/\d+$/);
     }
     await X.bundles({ query }, out.order_id);
@@ -5429,4 +5460,179 @@ test('finding 23: costs need the cost permission, not the price permission', asy
   assert.doesNotMatch(rep, /Inventory at cost/);
   const admin = await (await fetch(`${base}/supplies`)).text();
   assert.match(admin, /Cost each/);
+});
+
+// ---- Phase 10.8: history and the manufacturing lifecycle -------------------------------------
+const p108 = {
+  async readyOrder(extra = {}) {
+    const { id, customer } = await p107.order(extra);
+    await addPhotos(id);
+    await packAll(id);
+    const r = await p107.form(`/orders/${id}/status`, { status: 'ready', tick_all: '1' });
+    assert.strictEqual(r.where, `/orders/${id}`, r.where);
+    return { id, customer };
+  },
+};
+
+test('finding 24: taking back a run keeps the original, adds a reversal, and needs a reason; finished orders need a manager', async () => {
+  const { reverseRun } = require('../src/production');
+  const { tx } = require('../src/db');
+  const { id } = await p107.order();
+  const item = (await p107.one('SELECT order_item_id FROM order_items WHERE order_id = $1', [id])).order_item_id;
+  const coil = await p107.coil(500);
+  const run = await p107.one('INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used) VALUES ($1, $2, 4, 120, 40) RETURNING production_run_id', [coil.coil_id, item]);
+  assert.strictEqual(Number((await p107.one('SELECT current_lf FROM coils WHERE coil_id = $1', [coil.coil_id])).current_lf), 460);
+  await assert.rejects(tx((db) => reverseRun(db, run.production_run_id, { who: 'T', reason: ' ' })), /Say why/);
+  // Two people take it back at the same moment: one wins, the footage comes back once.
+  const both = await Promise.allSettled([1, 2].map(() => tx((db) => reverseRun(db, run.production_run_id, { who: 'T', reason: 'Wrong coil' }))));
+  assert.strictEqual(both.filter((x) => x.status === 'fulfilled').length, 1);
+  assert.match(both.find((x) => x.status === 'rejected').reason.message, /already taken back/);
+  assert.strictEqual(Number((await p107.one('SELECT current_lf FROM coils WHERE coil_id = $1', [coil.coil_id])).current_lf), 500);
+  const rev = await p107.one('SELECT * FROM production_run_reversals WHERE production_run_id = $1', [run.production_run_id]);
+  assert.strictEqual(rev.reason, 'Wrong coil');
+  assert.strictEqual(Number(rev.original.lf_used), 40);
+  const txns = (await query('SELECT txn_type::text AS t, lf_delta FROM coil_transactions WHERE reversed_run_id = $1 ORDER BY coil_txn_id', [run.production_run_id])).rows;
+  assert.deepStrictEqual(txns.map((t) => [t.t, Number(t.lf_delta)]), [['production', -40], ['run_reversal', 40]], 'the original use is still there');
+  await assert.rejects(query('UPDATE production_run_reversals SET reason = $2 WHERE production_run_id = $1', [run.production_run_id, 'x']));
+  // On a completed order only an Admin or Manager can take it back.
+  const run2 = await p107.one('INSERT INTO production_runs (coil_id, order_item_id, pieces, length_in, lf_used) VALUES ($1, $2, 4, 120, 40) RETURNING production_run_id', [coil.coil_id, item]);
+  await query("UPDATE orders SET status = 'completed', completed_at = now() WHERE order_id = $1", [id]);
+  await assert.rejects(tx((db) => reverseRun(db, run2.production_run_id, { who: 'T', reason: 'x' })), /Only an Admin or Manager/);
+  const prod = await signIn('production');
+  const r = await p107.form(`/runs/${run2.production_run_id}/undo`, { reason: 'Bad cut', back: `/orders/${id}` }, prod);
+  assert.match(r.where, /Only an Admin or Manager/);
+  const r2 = await p107.form(`/runs/${run2.production_run_id}/undo`, { reason: 'Bad cut', back: `/orders/${id}` });
+  assert.doesNotMatch(r2.where, /error/);
+  assert.strictEqual((await p107.one('SELECT authorized_by FROM production_run_reversals WHERE production_run_id = $1', [run2.production_run_id])).authorized_by !== null, true);
+});
+
+test('finding 25 + decision 2: shipped bundles stay; only an Admin or Manager corrects a finished order', async () => {
+  const { id } = await p108.readyOrder();
+  const X = require('../src/dispatch');
+  const { tx } = require('../src/db');
+  await tx((db) => X.recordHandoff(db, id, 'pickup', 'Joe', null, 'T'));
+  const b = await p107.one('SELECT sb.bundle_id FROM shipment_bundles sb JOIN shipments s USING (shipment_id) WHERE s.order_id = $1 LIMIT 1', [id]);
+  await assert.rejects(query('DELETE FROM order_bundles WHERE bundle_id = $1', [b.bundle_id]), /foreign key|violates/);
+  await query("UPDATE orders SET status = 'completed', completed_at = now() WHERE order_id = $1", [id]);
+  const withStatus = await signIn('production', ['drawings', 'production', 'status']);
+  assert.match((await p107.form(`/orders/${id}/correct`, { reason: 'Wrong length' }, withStatus)).where, /Only an Admin or Manager/);
+  assert.strictEqual((await p107.one('SELECT correcting FROM orders WHERE order_id = $1', [id])).correcting, false);
+  assert.match((await p107.form(`/orders/${id}/correct`, { reason: 'Wrong length' })).where, /\/edit$/);
+});
+
+test('finding 27: opening an order changes nothing; one-time jobs run once', async () => {
+  const { id } = await p107.order();
+  const snap = async () => (await query(`SELECT
+      (SELECT count(*) FROM work_orders WHERE order_id = $1) AS wo, (SELECT count(*) FROM work_order_events e JOIN work_orders w USING (work_order_id) WHERE w.order_id = $1) AS woe,
+      (SELECT count(*) FROM coil_reservation_events) AS re, (SELECT count(*) FROM order_revisions WHERE order_id = $1) AS rev,
+      (SELECT updated_at FROM orders WHERE order_id = $1) AS upd, (SELECT count(*) FROM exception_seen) AS seen`, [id])).rows[0];
+  const before = await snap();
+  assert.strictEqual((await fetch(`${base}/orders/${id}`)).status, 200);
+  await fetch(`${base}/exec/exceptions`);
+  await fetch(`${base}/schedule`);
+  assert.deepStrictEqual(await snap(), before);
+  const M = require('../src/maintenance');
+  await query("DELETE FROM maintenance_jobs WHERE name = 'backfill-bundles'");
+  await M.run('backfill-bundles');
+  await M.run('backfill-bundles');
+  const j = await p107.one("SELECT runs, finished_at FROM maintenance_jobs WHERE name = 'backfill-bundles'");
+  assert.strictEqual(j.runs, 1);
+  assert.ok(j.finished_at);
+});
+
+test('finding 28 + decisions 7-10: one work order lifecycle; Ready means packed; Completed records the hand-over; cancel closes the rest', async () => {
+  const WO = require('../src/work-orders');
+  const { tx } = require('../src/db');
+  // Filled from stock: needs a reason, closes as done that way, and Ready can follow.
+  const { id } = await p107.order();
+  const w = await p107.one("SELECT work_order_id FROM work_orders WHERE order_id = $1 AND status = 'planned'", [id]);
+  await assert.rejects(tx((db) => WO.fromStock(db, w.work_order_id, 'T', '')), /what stock/);
+  const sales = await signIn('sales');
+  assert.match((await p107.form(`/work-orders/${w.work_order_id}/from-stock`, { reason: 'rack 3' }, sales)).where, /Only an Admin or Manager/);
+  assert.strictEqual((await p107.form(`/work-orders/${w.work_order_id}/from-stock`, { reason: '4 pieces from rack 3' })).where, `/work-orders/${w.work_order_id}`);
+  const done = await p107.one('SELECT status, resolution, resolution_reason, resolved_by FROM work_orders WHERE work_order_id = $1', [w.work_order_id]);
+  assert.deepStrictEqual([done.status, done.resolution, done.resolution_reason], ['done', 'from_stock', '4 pieces from rack 3']);
+  await addPhotos(id);
+  // Ready needs Pack & check.
+  assert.match((await p107.form(`/orders/${id}/status`, { status: 'ready', tick_all: '1' })).where, /checked in Pack/);
+  await packAll(id);
+  assert.strictEqual((await p107.form(`/orders/${id}/status`, { status: 'ready', tick_all: '1' })).where, `/orders/${id}`);
+  // Completed on the order page records a picked-up shipment with every bundle.
+  assert.strictEqual((await p107.form(`/orders/${id}/status`, { status: 'completed' })).where, `/orders/${id}`);
+  const s = await p107.one("SELECT status, (SELECT count(*)::int FROM shipment_bundles sb WHERE sb.shipment_id = s.shipment_id) AS n FROM shipments s WHERE order_id = $1", [id]);
+  assert.strictEqual(s.status, 'picked_up');
+  assert.strictEqual(s.n, (await p107.one('SELECT count(*)::int AS n FROM order_bundles b JOIN order_items oi USING (order_item_id) WHERE oi.order_id = $1', [id])).n);
+
+  // Waived work orders say so; a work order left with no lines is superseded, not deleted.
+  const { id: o2 } = await p107.order({ items: [{ product_id: await productId('TRM-D-STYLE-90'), pieces: 2, length_in: 120, unit_price: 10 }] });
+  const w2 = await p107.one("SELECT work_order_id FROM work_orders WHERE order_id = $1", [o2]);
+  await p107.form(`/work-orders/${w2.work_order_id}/cancel`, { reason: 'Customer had some' });
+  assert.strictEqual((await p107.one('SELECT resolution FROM work_orders WHERE work_order_id = $1', [w2.work_order_id])).resolution, 'waived');
+  // A line comes off the order: its picking work order has nothing left and is superseded.
+  const acc = (await p107.one("SELECT product_id FROM products WHERE category = 'accessory' AND active AND NOT is_rental LIMIT 1")).product_id;
+  const { id: o4 } = await p107.order({ items: [{ product_id: await productId('TRM-D-STYLE-90'), pieces: 2, length_in: 120, unit_price: 10 }, { product_id: acc, pieces: 3, unit_price: 5 }] });
+  const pick = await p107.one("SELECT w.work_order_id, wl.order_item_id FROM work_orders w JOIN work_centers c USING (work_center_id) JOIN work_order_lines wl USING (work_order_id) WHERE w.order_id = $1 AND c.code = 'PICK'", [o4]);
+  await query('DELETE FROM work_order_lines WHERE order_item_id = $1', [pick.order_item_id]);
+  await query('DELETE FROM order_items WHERE order_item_id = $1', [pick.order_item_id]);
+  await tx((db) => WO.sync(db, o4, 'T'));
+  const sup = await p107.one('SELECT status, resolution FROM work_orders WHERE work_order_id = $1', [pick.work_order_id]);
+  assert.deepStrictEqual([sup.status, sup.resolution], ['cancelled', 'superseded']);
+
+  // Cancel: open shipments are called off, open work orders close as order_cancelled, reservations go.
+  const { id: o3 } = await p107.order();
+  await packAll(o3);
+  const X = require('../src/dispatch');
+  const sh = Number((await p107.form(`/orders/${o3}/shipments`, { kind: 'pickup' })).where.match(/\/shipments\/(\d+)/)[1]);
+  assert.strictEqual((await p107.form(`/orders/${o3}/status`, { status: 'cancelled' })).where, `/orders/${o3}`);
+  assert.strictEqual((await p107.one('SELECT status FROM shipments WHERE shipment_id = $1', [sh])).status, 'cancelled');
+  const w3 = await p107.one('SELECT status, resolution FROM work_orders WHERE order_id = $1', [o3]);
+  assert.deepStrictEqual([w3.status, w3.resolution], ['cancelled', 'order_cancelled']);
+  assert.strictEqual((await p107.one("SELECT count(*)::int AS n FROM coil_reservations r JOIN order_items oi USING (order_item_id) WHERE oi.order_id = $1 AND r.status = 'active'", [o3])).n, 0);
+  assert.ok(X);
+});
+
+test('decision 14: two people finishing the same shipment at once hand it over once', async () => {
+  const X = require('../src/dispatch');
+  const { tx } = require('../src/db');
+  const { id } = await p108.readyOrder();
+  const sh = Number((await p107.form(`/orders/${id}/shipments`, { kind: 'pickup' })).where.match(/\/shipments\/(\d+)/)[1]);
+  const qbo = require('../src/qbo');
+  const real = qbo.invoiceNeeded;
+  const calls = [];
+  qbo.invoiceNeeded = async (db, orderId) => { calls.push(orderId); };
+  try {
+    const both = await Promise.allSettled([1, 2].map(() => tx((db) => X.complete(db, sh, { recipientName: 'Joe', allBundles: true, who: 'T', hasPhoto: true }))));
+    assert.strictEqual(both.filter((x) => x.status === 'fulfilled').length, 1, JSON.stringify(both.map((x) => x.reason && x.reason.message)));
+    assert.match(both.find((x) => x.status === 'rejected').reason.message, /Already/);
+  } finally { qbo.invoiceNeeded = real; }
+  assert.strictEqual(calls.length, 1, 'one invoice');
+  assert.strictEqual((await p107.one('SELECT status FROM orders WHERE order_id = $1', [id])).status, 'completed');
+  assert.strictEqual((await p107.one("SELECT count(*)::int AS n FROM shipment_bundles sb WHERE sb.shipment_id = $1 AND done_at IS NOT NULL", [sh])).n,
+    (await p107.one('SELECT count(*)::int AS n FROM order_bundles b JOIN order_items oi USING (order_item_id) WHERE oi.order_id = $1', [id])).n);
+});
+
+test('finding 29: two report requests at once keep their own filters', async () => {
+  const pages = await Promise.all(['2026-01', '2026-02', '2026-03', '2026-04'].map((m) => fetch(`${base}/exec/sales?from=${m}-01&to=${m}-28`).then((r) => r.text())));
+  pages.forEach((p, i) => {
+    const links = [...p.matchAll(/href="\?([^"]*csv=[^"]*)"/g)].map((x) => x[1].replace(/&amp;/g, '&'));
+    assert.ok(links.length, 'has a spreadsheet link');
+    for (const l of links) assert.match(l, new RegExp(`from=2026-0${i + 1}-01`), l);
+  });
+});
+
+test('historical data review is read-only and lists what needs a decision', async () => {
+  const { id } = await p107.order();
+  await query("INSERT INTO order_deposits (order_id, amount, method, note, entered_by, received_on) VALUES ($1, 50, 'carried_over', 'old box', 'T', current_date)", [id]);
+  await query("UPDATE orders SET status = 'completed', completed_at = now() WHERE order_id = $1", [id]);
+  const before = (await p107.one('SELECT count(*)::int AS n FROM work_orders')).n;
+  const page = await (await fetch(`${base}/admin/data-review`)).text();
+  assert.match(page, /Deposits entered without how or when they were paid/);
+  assert.match(page, /work orders still open/);
+  assert.doesNotMatch(page, /Couldn't run/);
+  const csv = await (await fetch(`${base}/admin/data-review?csv=1`)).text();
+  assert.match(csv, new RegExp((await p107.one('SELECT order_number FROM orders WHERE order_id = $1', [id])).order_number));
+  assert.strictEqual((await p107.one('SELECT count(*)::int AS n FROM work_orders')).n, before);
+  assert.strictEqual((await p107.one("SELECT status FROM work_orders WHERE order_id = $1 LIMIT 1", [id])).status, 'planned', 'nothing closed by the review');
+  const sales = await signIn('sales');
+  assert.strictEqual((await fetch(`${base}/admin/data-review`, { headers: { cookie: sales }, redirect: 'manual' })).status !== 200, true);
 });

@@ -45,6 +45,7 @@ router.get('/admin', need('admin'), async (req, res) => {
       ${card('/colors', 'Colors and finishes', `${c.colors} colors. Add colors, premiums and finishes.`)}
       ${card('/admin/screws', 'Screws and clips', 'Which screws and clips go with each panel and framing, and how many.')}
       ${card('/admin/outbound', 'Outside services', 'What this server may contact: QuickBooks, email, maps.')}
+      ${card('/admin/data-review', 'Data review', 'Read-only list of older records the December 2026 corrections may affect.')}
       ${card('/admin/quickbooks', 'QuickBooks', 'Connect QuickBooks. Customers sync both ways; orders become invoices when Ready.')}
       ${card('/admin/email', 'Email', mail.configured() ? 'Email is set up. Send a test and see what the CRM has sent.'
     : 'Not set up yet. Customers get links you copy by hand.')}
@@ -88,6 +89,27 @@ router.get('/admin/outbound', need('admin'), async (req, res) => {
       <p>This database came from <strong>${s.claim}</strong> (a copy or a restore). Only claim it if this site is now the real one, for example after restoring the live database. Then QuickBooks and email work from here, and stop from "${s.claim}".</p>
       <form method="post" action="/admin/outbound/claim"><label class="check"><input type="checkbox" name="sure" value="1" required> This site is now the real CRM for this database</label>
         <button class="btn primary">Claim this database</button></form></div>` : ''}` }));
+});
+// Historical data review (Phase 10.8): read-only list of records the corrections may affect.
+router.get('/admin/data-review', need('admin'), async (req, res) => {
+  const checks = await require('../data-review').run(require('../db').pool);
+  if (req.query.csv) {
+    const cell = (v) => (v == null ? '' : /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
+    const lines = [['check', 'management review', 'record', 'original', 'proposed', 'reason', 'impact', 'unit'].join(',')];
+    for (const c of checks) for (const r of c.rows) lines.push([c.title, c.review ? 'yes' : 'no', r.record, r.original, r.proposed, r.reason, r.impact, r.unit].map(cell).join(','));
+    res.set('Content-Type', 'text/csv').set('Content-Disposition', 'attachment; filename="data-review.csv"');
+    return res.send(lines.join('\n'));
+  }
+  res.send(layout({ title: 'Data review', active: '/admin', body: html`
+    <p><a href="/admin">← Admin</a></p><h1>Data review</h1>
+    <p>Existing records the December 2026 corrections may affect. <strong>Read only:</strong> this page changes nothing, here or in QuickBooks.
+      "Management review" means someone has to decide; nothing is fixed automatically. <a href="?csv=1">Download spreadsheet</a></p>
+    ${checks.map((c) => html`<section class="card"><h2>${c.title} <span class="muted small">${c.rows.length} ${c.review ? '· management review' : ''}</span></h2>
+      ${c.error ? html`<p class="alert">Couldn't run: ${c.error}</p>` : !c.rows.length ? html`<p class="muted">None.</p>` : html`
+      <table class="list"><thead><tr><th>Record</th><th>Recorded</th><th>Proposed</th><th>Why</th><th class="num">Impact</th></tr></thead><tbody>
+        ${c.rows.slice(0, 200).map((r) => html`<tr><td>${r.record}</td><td>${r.original}</td><td>${r.proposed}</td><td class="small">${r.reason}</td>
+          <td class="num">${r.impact == null ? '' : r.unit === 'money' ? money(r.impact) : `${num(r.impact)} ${r.unit || ''}`}</td></tr>`)}
+      </tbody></table>${c.rows.length > 200 ? html`<p class="muted small">First 200 shown; the spreadsheet has all ${c.rows.length}.</p>` : ''}`}</section>`)}` }));
 });
 router.post('/admin/outbound/claim', need('admin'), async (req, res) => {
   if (req.body.sure !== '1') return res.redirect('/admin/outbound?error=Tick the box first.');

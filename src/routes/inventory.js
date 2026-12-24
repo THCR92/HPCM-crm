@@ -3,9 +3,9 @@
 const { query, tx } = require('../db');
 const { html, layout, money, num, date, printButton, printedLine } = require('../html');
 const { feetInches } = require('../length');
-const { footage, undoRun, runError } = require('../production');
+const { footage, reverseRun, runError } = require('../production');
 const Reservations = require('../reservations');
-const { can, need, userName } = require('../auth');
+const { can, need, userName, currentUser } = require('../auth');
 
 const router = require('../async-router')();
 
@@ -15,7 +15,7 @@ const COIL_STATUS = {
 };
 const TXN_LABEL = {
   receive: 'Received', production: 'Run', scrap: 'Scrap', reweigh_adjust: 'Footage corrected',
-  return_to_vendor: 'Returned to supplier',
+  return_to_vendor: 'Returned to supplier', run_reversal: 'Run taken back',
 };
 const ON_HAND = "status IN ('received','in_stock','on_machine')";
 
@@ -532,9 +532,12 @@ router.post('/stock/:id(\\d+)/remove', need('inventory'), async (req, res) => {
 // Undo a run logged by mistake (from the coil or order page).
 router.post('/runs/:id(\\d+)/undo', need('production'), async (req, res) => {
   const backTo = typeof req.body.back === 'string' && req.body.back.startsWith('/') ? req.body.back : '/coils';
+  // Reversed with a reason and kept as history (finding 24). Runs on finished orders need an
+  // Admin or Manager with the status permission (decision 2).
+  const boss = require('../auth').canCorrect();
   try {
     await tx(async (db) => {
-      const run = await undoRun(db, Number(req.params.id));
+      const run = await reverseRun(db, Number(req.params.id), { who: userName(), reason: req.body.reason, authorizedBy: boss ? userName() : null });
       // The line's reservation comes back (database trigger); the order squares up what it holds.
       const { rows: [l] } = run && run.order_item_id
         ? await db.query('SELECT order_id FROM order_items WHERE order_item_id = $1', [run.order_item_id]) : { rows: [] };

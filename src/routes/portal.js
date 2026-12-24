@@ -385,7 +385,7 @@ router.get('/portal/orders/:id(\\d+)', signedIn, async (req, res) => {
     </div>`;
   // A change to their order waiting for approval (Tyler 2026-12-22).
   const co = isQuote ? null : await ChangeOrders.openFor(o.order_id);
-  const coBox = co ? ChangeOrders.portalBox(o, co, await ChangeOrders.linesOf(co.change_order_id),
+  const coBox = co ? ChangeOrders.portalBox(o, co, await ChangeOrders.viewLines(co),
     { canAnswer: l.can_approve, prices: l.portal_line_prices || l.portal_totals }) : '';
   const placedBox = o.placed_in_portal && !isQuote && o.status !== 'cancelled'
     ? html`<div class="notice no-print">Ordered by ${o.approved_by}${o.ordered_on ? ` on ${date(o.ordered_on)}` : ''}.</div>` : '';

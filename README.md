@@ -192,6 +192,49 @@ works out the square feet, linear feet and price for every line.
   Connecting a different company (test, then real) forgets the old company's ids. Tokens are
   stored encrypted. Every call is listed under Recent activity (`qbo_sync_log`).
 
+## Added in November–December 2026 (Priorities 1–10 and the corrections)
+
+Each module's rules live in one file under `src/`; the routes in `src/routes/` only call them.
+Permissions are per user (Admin > Users); "Admin or Manager" below means that role plus the
+named permission.
+
+- **Revisions and change orders** (`src/revisions.js`, `src/change-orders.js`): an order is
+  frozen at each approved revision (Rev 1, 2…). Editing an Ordered order makes a change order
+  with a before/after record, production and customer sign-offs, and manager approval; any
+  later change clears the sign-offs. Finished orders are changed with "Correct this order…"
+  (Admin or Manager with status).
+- **Coil reservations** (`src/reservations.js`): footage is held per line on a coil or on coil
+  on the way; runs use it up; holds are released when lines, orders or coil change.
+- **Work orders** (`src/work-orders.js`, `/work-orders`): one per work center per order, with
+  start, hold, finish, QC, rejects and picking. Each closed work order records how: made and
+  passed QC, made (ticked Done), filled from stock, not needed, superseded or order cancelled.
+- **Status meanings** (`src/order-status.js`, one set of checks for every path):
+  Ready = made, picked, QC passed, packed (Pack & check) and length photos;
+  Completed = the customer has everything (a pickup or delivery is recorded);
+  Cancelled = open shipments called off, open work closed, coil released; history kept.
+- **Production runs** (`src/production.js`): every cut from a coil (order, stock, flat sheet)
+  passes the same coil checks. Taking a run back records a reversal with a reason; the original
+  stays (Admin or Manager on finished orders).
+- **QuickBooks invoice queue** (`src/qbo-queue.js`, Admin > QuickBooks check page): invoices
+  are saved jobs with one worker per order and retries; deposits are recorded on the order page.
+- **Credit and margin** (`src/controls.js`, `src/credit-suggest.js`): credit limits, holds,
+  deposit rules, margin floors with manager approval, suggested limits from QuickBooks history.
+- **Purchasing and receiving** (`src/purchasing.js`, `/purchasing`): suppliers, purchase
+  orders, receiving (coil from a PO is received only on the PO), quarantine, reorder ideas.
+- **Production schedule** (`src/schedule.js`, `/schedule`): machine calendar, estimates once
+  speeds are entered, release checks, promise dates.
+- **Job costing** (`src/job-cost.js`, `/reports/profit`): estimated vs actual cost per order; jobs with
+  missing costs are shown as such and left out of margin totals.
+- **Dispatch** (`src/dispatch.js`, `/dispatch`): shipments, runs, driver phone screen,
+  signatures and photos, delivery cost. Notices are off until turned on.
+- **Executive pages** (`src/exec.js`, `/exec`): sales, business development, markets,
+  manufacturing, inventory, money, goals and exceptions, with definitions on each page.
+- **Data review** (Admin > Data review, or `node scripts/data-review.js`): read-only list of
+  older records the corrections may affect, for a manager to decide on.
+- **Safety switches** (Admin > Outside services): QuickBooks, email and maps only work on the
+  deployment that owns the database (`HPCM_OUTBOUND`, `HPCM_INSTANCE`). Tests refuse to run
+  except on a database created and marked for testing (`npm test`).
+
 ## How it's built
 
 - `db/schema.sql` – the PostgreSQL database design (coils, finished panels, trim,

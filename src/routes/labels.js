@@ -173,8 +173,10 @@ async function ensureBundles(orderId, inTx = null) {
   });
 }
 
-async function orderLines(orderId) {
-  await ensureBundles(orderId);
+// Pages only read the bundles; they are made with the order's work orders (finding 27).
+// Saving on Pack & check makes any missing ones first (ensure).
+async function orderLines(orderId, { ensure = false } = {}) {
+  if (ensure) await ensureBundles(orderId);
   const { rows } = await query(`
     SELECT oi.order_item_id, oi.line_no, oi.pieces, oi.pricing_unit, oi.width_in, oi.packed_at, oi.packed_by,
            fn_format_length(oi.length_in) AS length_display, p.name AS product_name, p.category, p.bundle_size,
@@ -370,7 +372,7 @@ router.get('/orders/:id(\\d+)/pack', need('production'), async (req, res) => {
 router.post('/orders/:id(\\d+)/pack/bundles', need('production'), async (req, res) => {
   const orderId = Number(req.params.id);
   const to = (k, m) => res.redirect(`/orders/${orderId}/pack?${k}=${encodeURIComponent(m)}`);
-  const lines = await orderLines(orderId);
+  const lines = await orderLines(orderId, { ensure: true });
   const l = lines.find((x) => x.order_item_id === Number(req.body.order_item_id));
   if (!l) return to('err', 'That line isn\'t on this order.');
   if (l.bundles.some((b) => b.packed_at)) return to('err', `Line ${l.line_no} already has checked bundles. Undo them first.`);
@@ -413,7 +415,7 @@ router.post('/orders/:id(\\d+)/pack', need('production'), async (req, res) => {
     const { rows: [other] } = await query('SELECT order_number FROM orders WHERE order_id = $1', [hit.orderId]);
     return to('err', `WRONG ORDER: that bundle belongs to ${other.order_number}, not ${o.order_number}.`);
   }
-  const lines = await orderLines(orderId);
+  const lines = await orderLines(orderId, { ensure: true });
   const line = lines.find((l) => l.order_item_id === (hit.kind === 'bundle' ? hit.lineId : hit.id));
   if (!line) return to('err', 'That line doesn\'t get packed.');
   let bundle;
@@ -441,7 +443,7 @@ router.post('/orders/:id(\\d+)/pack', need('production'), async (req, res) => {
 
 router.post('/orders/:id(\\d+)/pack/complete', need('production'), async (req, res) => {
   const orderId = Number(req.params.id);
-  const lines = await orderLines(orderId);
+  const lines = await orderLines(orderId, { ensure: true });
   const bundles = lines.flatMap((l) => l.bundles);
   const { rows: [o] } = await query('SELECT status FROM orders WHERE order_id = $1', [orderId]);
   if (!o || !PACK_STATUSES.includes(o.status)) return res.redirect(`/orders/${orderId}/pack`);

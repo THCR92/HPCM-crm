@@ -11,7 +11,7 @@ async function missingPhotos(orderId, db = { query }) {
     SELECT oi.order_item_id, oi.line_no, p.name AS product_name, fn_format_length(oi.length_in) AS length_display
     FROM order_items oi JOIN products p USING (product_id)
     WHERE oi.order_id = $1 AND ${NEEDS_PHOTO}
-      AND NOT EXISTS (SELECT 1 FROM order_attachments a WHERE a.order_item_id = oi.order_item_id AND a.is_proof)
+      AND NOT EXISTS (SELECT 1 FROM order_attachments a WHERE a.order_item_id = oi.order_item_id AND a.is_proof AND a.retired_at IS NULL)
     ORDER BY oi.line_no`, [orderId]);
   return rows;
 }
@@ -34,7 +34,7 @@ const missingText = (rows) => `Take a length check photo of every line first (a 
 // Photos on an order, by line.
 async function photosByLine(orderId) {
   const { rows } = await query(`SELECT attachment_id, order_item_id, filename, uploaded_by, created_at FROM order_attachments
-    WHERE order_id = $1 AND is_proof ORDER BY attachment_id`, [orderId]);
+    WHERE order_id = $1 AND is_proof AND retired_at IS NULL ORDER BY attachment_id`, [orderId]);
   const by = new Map();
   for (const r of rows) {
     if (!by.has(r.order_item_id)) by.set(r.order_item_id, []);
