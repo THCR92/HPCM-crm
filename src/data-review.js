@@ -4,7 +4,7 @@
 // why, the money or inventory involved, and whether a manager has to decide.
 const CHECKS = [
   {
-    key: 'deposit_no_evidence', title: 'Deposits entered without how or when they were paid (finding 14)', review: true,
+    key: 'deposit_no_evidence', title: 'Deposits entered without how or when they were paid (finding 13)', review: true,
     sql: `SELECT o.order_number AS record, d.amount AS original, 'Record the payment method, reference and date, or remove the deposit' AS proposed,
             d.note AS reason, d.amount AS impact, 'money' AS unit
           FROM order_deposits d JOIN orders o USING (order_id) WHERE d.method = 'carried_over' ORDER BY o.order_number`,
@@ -49,7 +49,7 @@ const CHECKS = [
             AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.order_id = o.order_id AND s.status IN ('delivered', 'picked_up')) ORDER BY o.completed_at DESC NULLS LAST`,
   },
   {
-    key: 'zero_delivery', title: 'Delivery orders with a $0 delivery charge (finding 7)', review: true,
+    key: 'zero_delivery', title: 'Delivery orders with a $0 delivery charge (finding 6)', review: true,
     sql: `SELECT o.order_number AS record, '$0 delivery' AS original, 'Keep $0 if it was given on purpose; otherwise it may have been lost when the order was saved' AS proposed,
             'Before the fix a typed $0 could be replaced by the standard charge, and a blank charge saved as $0' AS reason, NULL::numeric AS impact, 'money' AS unit
           FROM orders o WHERE o.fulfillment IN ('delivery', 'run_on_site') AND COALESCE(o.delivery_charge, 0) = 0 AND o.delivery_charge_manual IS NULL
@@ -62,7 +62,7 @@ const CHECKS = [
           FROM profit_cache p JOIN orders o USING (order_id) WHERE (p.data->>'complete')::boolean IS FALSE AND o.status IN ('completed', 'invoiced') ORDER BY o.order_number`,
   },
   {
-    key: 'co_ok_then_changed', title: 'Customer approvals given before the change order was changed again (finding 21)', review: true,
+    key: 'co_ok_then_changed', title: 'Customer approvals given before the change order was changed again (finding 20)', review: true,
     sql: `SELECT o.order_number || ' / CO-' || co.co_no AS record, 'Customer OK ' || to_char(co.customer_ok_at AT TIME ZONE 'America/Denver', 'YYYY-MM-DD HH24:MI') AS original,
             'Ask the customer again' AS proposed, 'A drawing was added or taken off after the customer said yes' AS reason, co.total_after - co.total_before AS impact, 'money' AS unit
           FROM change_orders co JOIN orders o USING (order_id)
